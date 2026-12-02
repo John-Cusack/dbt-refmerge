@@ -41,13 +41,13 @@ dbt-refmerge scan [--project-dir PATH] [--adapter NAME] [--format text|json|gith
 
 Reads every `.sql` file under the project's `model-paths`. It reports a lead for each model where two or more CTEs import the same `ref()` or `source()`, or where a direct import can select fewer columns. No dbt command runs and nothing connects to a warehouse. If `target/manifest.json` exists, `scan` uses it to name the upstream model for duplicate imports. [Column pruning](column-pruning.md) describes supported SQL and conservative limits.
 
-A model whose SQL doesn't start like a query (`with`, `select`, `from`, `values` or `(`, after Jinja), such as a Snowflake semantic view, is skipped.
+A model whose SQL doesn't start like a query, such as a Snowflake semantic view, is skipped. The first SQL word must be `with`, `select`, `from` or `values` (or the SQL starts with `(`), ignoring comments, Jinja tags, and the bodies of `{% set %}` blocks, macros and calls. A model whose SQL starts after a Jinja expression other than `config()` is always read, since the expression may render the start of the query.
 
-Strings and comments are read with the dialect's own rules, such as Snowflake's `//` comments, `$$...$$` strings and backslash escapes.
+Strings and comments are read with the dialect's own rules: backslash escapes in strings on Snowflake, BigQuery, Databricks, Spark, Redshift and ClickHouse; `//` comments on Snowflake; `#` comments on BigQuery and ClickHouse; `$$...$$` strings on Snowflake and `$tag$...$tag$` strings on PostgreSQL-family adapters. Everywhere else, including PostgreSQL standard strings and Athena, a backslash is an ordinary character.
 
 Some leads are information only (`info` in the output), and `--fail-on finding` never counts them:
 
-- CTEs that transform a relation another CTE imports, reported as `TRANSFORM_SHARES_UPSTREAM`. A join, `group by` or aggregate, a window (`over`, `qualify`), `distinct`, a set operation or a row limit makes a CTE a transformation rather than an import.
+- CTEs that transform a relation another CTE imports, reported as `TRANSFORM_SHARES_UPSTREAM`. A CTE is a transformation when it selects `distinct` or `top n`, calls an aggregate or a window (`over`) in its select list, or has a join, a second relation, `group by`, `having`, `qualify`, a set operation or a row limit after its `from`. A subquery inside a filter doesn't count: a filtered, aliased or cast import is still an import, and two imports of one relation stay a finding.
 - A model whose CTE list `scan` can't parse (for example `WITH RECURSIVE`, or a CTE column list), reported only when it names the same relation in two literal `ref()`/`source()` calls. Its reason code is the parser's, usually `UNSUPPORTED_IMPORT_SHAPE`, or `JINJA_BRANCH_CTE` for a CTE defined in both branches of a Jinja `if`, and the parser's message is in the JSON `detail`.
 
 A model can have two leads: one for duplicate imports and one for column pruning.

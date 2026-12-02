@@ -83,23 +83,64 @@ def test_the_long_semantic_view_is_what_broke_the_cte_parser():
 
 
 @pytest.mark.parametrize(
-    ("sql", "expected"),
+    "sql",
     [
-        ("with a as (select 1) select * from a", True),
-        ("{{ config(materialized='table') }}\n-- note\nselect 1", True),
-        ("/* header */ (select 1) union all (select 2)", True),
-        ("from {{ ref('x') }} select k", True),
-        ("values (1), (2)", True),
-        ("{{ dbt_utils.union_relations(relations=[ref('a'), ref('b')]) }}", True),
-        ("", True),
-        ("{{ unterminated", True),
-        (SEMANTIC_VIEW_SMALL, False),
-        ("create or replace view v as select 1", False),
-        ("'a string first'", False),
+        "with a as (select 1) select * from a",
+        "{{ config(materialized='table') }}\nselect 1",
+        "-- header (see notes\n-- second line\nselect 1",
+        "/* header ( */\n/* another */ select 1",
+        "/* header */ (select 1) union all (select 2)",
+        "from {{ ref('x') }} select k",
+        "values (1), (2)",
+        "{{ log('building') }}\nselect 1",
+        "{{ dbt_utils.union_relations(relations=[ref('a'), ref('b')]) }}",
+        "{{ import_ctes(['orders']) }}\n, b as (select k from {{ ref('x') }})\nselect * from b",
+        "{% set cols = ['order_id', 'amount'] %}\nselect 1",
+        "{% set cols %}\norder_id, amount\n{% endset %}\nselect {{ cols }} from {{ ref('x') }}",
+        "{%- set cols -%}\norder_id\n{%- endset -%}\nselect {{ cols }} from {{ ref('x') }}",
+        "{% macro helper() %}\ncoalesce(a, b)\n{% endmacro %}\nselect {{ helper() }} from {{ ref('x') }}",
+        "{% call statement('cleanup') %}\ndelete from t\n{% endcall %}\nselect 1",
+        "{% if target.name == 'dev' %}\nselect 1\n{% else %}\nselect 2\n{% endif %}",
+        "",
+        "{{ unterminated",
+    ],
+    ids=[
+        "with",
+        "config",
+        "line-comments",
+        "block-comments",
+        "parenthesized",
+        "from-first",
+        "values",
+        "macro-call",
+        "macro-is-the-model",
+        "macro-renders-the-cte-start",
+        "inline-set",
+        "set-block",
+        "set-block-whitespace-control",
+        "macro-block",
+        "call-block",
+        "if-before-select",
+        "empty",
+        "unreadable-jinja",
     ],
 )
-def test_is_query_model(sql, expected):
-    assert is_query_model(sql.encode(), "snowflake") is expected
+def test_query_models_are_never_skipped(sql):
+    assert is_query_model(sql.encode(), "snowflake") is True
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        SEMANTIC_VIEW_SMALL,
+        SEMANTIC_VIEW_LONG,
+        "{% set note %}\nselect\n{% endset %}\ncreate or replace view v as select 1",
+        "create or replace view v as select 1",
+    ],
+    ids=["semantic-view", "long-semantic-view", "set-block-then-ddl", "ddl"],
+)
+def test_ddl_models_are_skipped(sql):
+    assert is_query_model(sql.encode(), "snowflake") is False
 
 
 def test_scan_skips_a_non_query_model_even_when_its_columns_could_be_pruned(make_project):
@@ -156,9 +197,11 @@ def test_jinja_alternatives_are_recognized_in_every_block_form(branches):
         "{% endif %}{% if a %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endif %}",
         "{% else %}{% if a %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endif %}",
     ],
-    ids=["copy-paste", "same-branch", "separate-blocks", "after-the-block", "stray-endif", "stray-else"],
+    ids=["copy-paste", "same-branch", "separate-blocks", "after-the-block", "unbalanced-endif", "unbalanced-else"],
 )
 def test_other_repeated_cte_names_stay_duplicate_cte_names(definitions):
+    # Only a proper if/else pair makes two definitions alternatives; with unbalanced tags the branches
+    # can't be told apart, so the repeat stays a duplicate (fail closed).
     with pytest.raises(SourceParseError) as exc_info:
         parse_source_model(f"with src as (select 1)\n{definitions}\nselect 1 from base".encode())
 
@@ -288,6 +331,53 @@ def test_a_transform_cte_over_an_imported_relation_is_named_information(transfor
         ("orders", "summary"),
         2,
         "ref('stg_orders')",
+    )
+
+
+_SUMMARY = ", summary as (select customer_id, count(*) as n from {{ ref('stg_orders') }} group by 1)\n"
+
+
+@pytest.mark.parametrize(
+    ("second_import", "code"),
+    [
+        ("select order_id, amount from {{ ref('stg_orders') }} where status = 'paid'", "NEEDS_COMPILED_ANALYSIS"),
+        ("select order_id from {{ ref('stg_orders') }}", "NEEDS_COMPILED_ANALYSIS"),
+        ("select * from {{ ref('stg_orders') }} where status = 'paid'", "UNSUPPORTED_IMPORT_SHAPE"),
+        (
+            "select * from {{ ref('stg_orders') }} where updated_at > (select max(updated_at) from {{ this }})",
+            "UNSUPPORTED_IMPORT_SHAPE",
+        ),
+        (
+            "select * from {{ ref('stg_orders') }} where customer_id in (select distinct k from {{ var('t') }})",
+            "UNSUPPORTED_IMPORT_SHAPE",
+        ),
+        ("select o.order_id from {{ ref('stg_orders') }} as o where o.amount > 0", "UNSUPPORTED_IMPORT_SHAPE"),
+        ("select order_id, amount::number(18, 2) as amount from {{ ref('stg_orders') }}", "UNSUPPORTED_IMPORT_SHAPE"),
+        ("select cast(amount as int) as amount, top from {{ ref('stg_orders') }}", "UNSUPPORTED_IMPORT_SHAPE"),
+        ("select * exclude (secret) from {{ ref('stg_orders') }} order by order_id", "UNSUPPORTED_IMPORT_SHAPE"),
+    ],
+    ids=[
+        "filtered",
+        "column-subset",
+        "filtered-star",
+        "incremental-subquery-filter",
+        "distinct-subquery-filter",
+        "aliased",
+        "cast",
+        "cast-and-keyword-column",
+        "exclude-and-order-by",
+    ],
+)
+def test_a_duplicate_import_next_to_a_transform_stays_a_failing_finding(second_import, code):
+    raw = f"{_IMPORT}, orders_again as ({second_import})\n{_SUMMARY}{_FINAL}".encode()
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "upper", "snowflake")
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.severity, finding.cte_names) == (
+        (ReasonCode(code),),
+        FindingSeverity.FINDING,
+        ("orders", "orders_again"),
     )
 
 

@@ -77,9 +77,29 @@ def test_bigquery_hash_comment_hides_its_paren():
     assert _names(sql, "bigquery") == ["a", "b"]
 
 
-@pytest.mark.parametrize("dialect", sorted({spec.sqlglot_dialect for spec in ADAPTER_SPECS.values()}))
-def test_every_adapter_dialect_tokenizes_a_plain_model(dialect):
-    assert _names(_two_imports("v = 'x'"), dialect) == ["a", "b"]
+# Which adapters read a backslash as an escape in a string, and `//` or `#` as a comment. PostgreSQL standard
+# strings (and every engine not marked) take a backslash literally; Athena queries run on Trino.
+_BACKSLASH = {"snowflake", "bigquery", "databricks", "spark", "redshift", "clickhouse"}
+_DOUBLE_SLASH = {"snowflake"}
+_HASH = {"bigquery", "clickhouse"}
+
+
+@pytest.mark.parametrize("adapter", sorted(ADAPTER_SPECS))
+def test_each_adapter_reads_the_same_sql_with_its_own_string_and_comment_rules(adapter):
+    dialect = ADAPTER_SPECS[adapter].sqlglot_dialect
+    backslash = "with a as (select k from {{ ref('x') }} where note <> 'C:\\' and k > (1))\nselect 1 from a"
+    slashes = "with a as (select k from {{ ref('x') }}) // note (\n, b as (select k from {{ ref('x') }}) select 1"
+    hashes = "with a as (select k from {{ ref('x') }}) # note (\n, b as (select k from {{ ref('x') }}) select 1"
+
+    # 'C:\' is a complete string where a backslash is literal; elsewhere it escapes the closing quote.
+    if adapter in _BACKSLASH:
+        with pytest.raises(SourceParseError, match="unbalanced CTE parens"):
+            parse_source_model(backslash.encode(), dialect=dialect)
+    else:
+        assert _names(backslash, dialect) == ["a"]
+    # Where `//` or `#` is not a comment, the list stops at it and the second CTE is not read as one.
+    assert _names(slashes, dialect) == (["a", "b"] if adapter in _DOUBLE_SLASH else ["a"])
+    assert _names(hashes, dialect) == (["a", "b"] if adapter in _HASH else ["a"])
 
 
 @pytest.mark.parametrize(

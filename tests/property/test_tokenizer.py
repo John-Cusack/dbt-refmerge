@@ -1,5 +1,6 @@
-"""Property tests: parens, quotes and comment markers inside strings, comments and Jinja comments never
-unbalance the CTE splitter of a well-formed model."""
+"""Property tests: parens, quotes and comment markers inside strings, comments and Jinja comments never move
+the CTE boundaries of a well-formed model. Each generated model must split into exactly its two CTEs, at the
+exact bytes they were written, with the second still read as an import."""
 
 import pytest
 from hypothesis import given, settings
@@ -43,19 +44,33 @@ def _jinja_comment(text: str) -> str:
     return "{# " + text.replace("#}", "# }") + " #}"
 
 
-def _model(string_literal: str, comments: list[str], identifier: str) -> str:
+_SECOND_CTE = "b as (select k, v from {{ ref('x') }})"
+
+
+def _model(string_literal: str, comments: list[str], identifier: str) -> tuple[str, str]:
+    """A two-CTE model, and the exact text of its first CTE."""
     first, second, third = comments
-    return (
-        f"{first}with a as (select k, {string_literal} as {identifier} from {{{{ ref('x') }}}})\n"
-        f"{second}, b as (select k, v from {{{{ ref('x') }}}}) {third}\n"
-        "select a.k, b.v from a join b on a.k = b.k\n"
-    )
+    first_cte = f"a as (select k, {string_literal} as {identifier} from {{{{ ref('x') }}}})"
+    sql = f"{first}with {first_cte}\n{second}, {_SECOND_CTE} {third}\nselect a.k, b.v from a join b on a.k = b.k\n"
+    return sql, first_cte
 
 
-def _assert_splits(sql: str, dialect: str | None) -> None:
-    model = parse_source_model(sql.encode(), dialect=dialect)
-    assert [cte.identifier.source_text for cte in model.ctes] == ["a", "b"]
-    assert model.ctes[1].ref_call is not None
+def _assert_splits(generated: tuple[str, str], dialect: str | None) -> None:
+    sql, first_cte = generated
+    data = sql.encode()
+    model = parse_source_model(data, dialect=dialect)
+
+    def text(span) -> str:
+        return data[span.start_byte : span.end_byte].decode()
+
+    # Exactly two CTEs, each spanning exactly the text it was written as.
+    assert [text(cte.cte_span) for cte in model.ctes] == [first_cte, _SECOND_CTE]
+    # The second is still a plain import of ref('x') with both its columns.
+    second = model.ctes[1]
+    assert second.ref_call is not None and second.ref_call.name == "x"
+    assert [p.output_identifier.source_text for p in second.projections] == ["k", "v"]
+    # The main query's references to both CTEs are found after the list.
+    assert sorted(ref.cte_identity.value for ref in model.downstream_refs) == ["a", "b"]
 
 
 def _comments(texts: list[str], extra_markers: tuple[str, ...] = ()) -> list[str]:
@@ -67,7 +82,7 @@ def _comments(texts: list[str], extra_markers: tuple[str, ...] = ()) -> list[str
 
 @given(payload, st.lists(payload, min_size=3, max_size=3), payload, st.integers(0, 2))
 @settings(max_examples=300)
-@pytest.mark.parametrize("dialect", [None, "postgres", "duckdb", "trino"])
+@pytest.mark.parametrize("dialect", [None, "postgres", "duckdb", "trino", "athena"])
 def test_quote_doubling_dialects_split_well_formed_models(dialect, text, comment_texts, identifier_text, rotate):
     comments = _comments(comment_texts[rotate:] + comment_texts[:rotate])
     _assert_splits(_model(_sql_string(text, backslash=False), comments, _quoted_identifier(identifier_text)), dialect)

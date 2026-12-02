@@ -347,27 +347,34 @@ def _token_re(
 _TOKEN_RE = _token_re()
 
 
+# Each warehouse's own string and comment rules, by sqlglot dialect name: line-comment markers, the string
+# quotes in which a backslash escapes the next character, and dollar-quoted strings. Written out rather than
+# read from sqlglot, whose tokenizers vary between releases and mix in other engines' rules (Athena's lists
+# Hive's backslash escapes, but Athena queries run on Trino, where a backslash is an ordinary character).
+# PostgreSQL standard strings, and every dialect not listed, keep a backslash literal.
+_LEXICONS: dict[str, tuple[tuple[str, ...], str, Literal["", "raw", "tagged"]]] = {
+    "snowflake": (("--", "//"), "'", "raw"),
+    "bigquery": (("--", "#"), "'\"", ""),
+    "databricks": (("--",), "'\"", ""),
+    "spark": (("--",), "'\"", ""),
+    "redshift": (("--",), "'", "tagged"),
+    "clickhouse": (("--", "#"), "'", "tagged"),
+    "postgres": (("--",), "", "tagged"),
+    "duckdb": (("--",), "", "tagged"),
+    "materialize": (("--",), "", "tagged"),
+}
+
+
 @functools.cache
 def _dialect_token_re(dialect: str) -> re.Pattern[str]:
-    """The tokenizer for a sqlglot dialect: its line comments (Snowflake ``//``, BigQuery ``#``), backslash
-    escapes in strings (Snowflake ``'it\\'s'``) and dollar-quoted strings, as sqlglot's tokenizer lexes them."""
-    from sqlglot.dialects.dialect import Dialect
-
-    tokenizer = Dialect.get_or_raise(dialect).tokenizer_class
-    escapes_backslash = "\\" in tokenizer.STRING_ESCAPES
-    string_quotes = {quote for quote in tokenizer.QUOTES if isinstance(quote, str)}
-    return _token_re(
-        line_comments=tuple(marker for marker in tokenizer.COMMENTS if isinstance(marker, str)),
-        backslash_quotes="".join(sorted(string_quotes & {"'", '"'})) if escapes_backslash else "",
-        dollar_strings=(
-            "raw" if "$$" in tokenizer.RAW_STRINGS else "tagged" if "$" in tokenizer.HEREDOC_STRINGS else ""
-        ),
-    )
+    line_comments, backslash_quotes, dollar_strings = _LEXICONS.get(dialect, (("--",), "", ""))
+    return _token_re(line_comments, backslash_quotes, dollar_strings)
 
 
 def tokenize_masked(masked_text: str, dialect: str | None = None) -> list[Token]:
     """Tokens of masked SQL. Without a dialect, only ``--`` and ``/* */`` comments and quote-doubling
-    escapes are known; pass the sqlglot dialect to lex the warehouse's own strings and comments."""
+    escapes are known; pass the sqlglot dialect to lex the warehouse's own strings and comments
+    (Snowflake ``//`` comments and ``$$...$$`` strings, backslash escapes where the warehouse has them)."""
     pattern = _TOKEN_RE if dialect is None else _dialect_token_re(dialect)
     # Every char matches some group, so the tokens tile the text. lastgroup is the outermost group that
     # matched, which closes last, so a dollar-quote tag group never names the token.
@@ -899,23 +906,22 @@ def has_unsupported_duplicate_candidates(model: ParsedSourceModel) -> bool:
     return any(not all(cte.ref_call is not None for cte in group) for group in shared_relation_groups(model))
 
 
-# Words that make a CTE body a transformation of its input rather than an import of it: joins,
-# aggregation, windows, de-duplication, set operations and row limits.
-_TRANSFORM_WORDS = frozenset(
+# Clauses that, at the top level of a CTE body after its FROM, make it a transformation of its input rather
+# than an import of it: joins, aggregation, windows, set operations and row limits. Words inside parentheses,
+# such as a subquery in a filter, don't count: `where updated_at > (select max(updated_at) from ...)` still
+# filters an import.
+_TRANSFORM_CLAUSES = frozenset(
     {
         "JOIN",
         "GROUP",
         "HAVING",
         "QUALIFY",
         "WINDOW",
-        "OVER",
-        "DISTINCT",
         "UNION",
         "INTERSECT",
         "EXCEPT",
         "MINUS",
         "LIMIT",
-        "TOP",
         "FETCH",
         "PIVOT",
         "UNPIVOT",
@@ -970,11 +976,13 @@ _AGGREGATE_FUNCTIONS = frozenset(
 
 
 def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
-    """Whether a CTE transforms what it reads (joins, aggregates, windows, distinct, set operations, limits,
-    or more than one relation in FROM), so it is not an import even of the relation it reads.
+    """Whether a CTE transforms what it reads, so it is not an import even of the relation it reads.
 
-    A supported import never is. Anything else counts as an import written in a shape dbt-refmerge
-    cannot merge, such as expressions, ``select *`` or an alias, which keeps a refusal fail closed.
+    A transformation is `select distinct` or `select top n`; an aggregate call or a window (`over`) in the
+    select list; or, at the top level after FROM, a join, a second relation, `group by`, `having`, `qualify`,
+    a set operation or a row limit. A supported import never is one. Anything else, such as a filtered,
+    aliased or cast import, `select *`, or a subquery in a filter, counts as an import written in a shape
+    dbt-refmerge cannot merge, which keeps a duplicate fail closed.
     """
     if cte.ref_call is not None:
         return False
@@ -984,35 +992,81 @@ def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
         if cte.body_span.start_byte <= model.decoded.char_to_byte[t.start] < cte.body_span.end_byte
     ]
     words = [t.text.upper() if t.kind == "word" else "" for t in body]
-    return (
-        # `* EXCEPT (col)` (BigQuery) drops a column; it is not a set operation.
-        any(
-            word in _TRANSFORM_WORDS and not (word == "EXCEPT" and _is_punct(body, idx - 1, "*"))
-            for idx, word in enumerate(words)
-        )
-        or any(
-            words[idx] in _AGGREGATE_FUNCTIONS and _is_punct(body, idx + 1, "(") and not _is_punct(body, idx - 1, ".")
-            for idx in range(len(body))
-        )
-        or bool(_comma_relation_indexes(body))
+    depths: list[int] = []
+    depth = 0
+    for token in body:
+        depth -= _is_punct([token], 0, ")")
+        depths.append(depth)
+        depth += _is_punct([token], 0, "(")
+    from_idx = next((idx for idx, word in enumerate(words) if word == "FROM" and depths[idx] == 0), len(body))
+    select_list = range(1, from_idx)
+    # `select top 10` / `select top (n)`, but not a column named `top`.
+    top_n = _is_word(body, 1, "TOP") and len(body) > 2 and (body[2].text == "(" or body[2].text.isdigit())
+    if _is_word(body, 1, "DISTINCT") or top_n:
+        return True
+    # A named window (`over w`) is defined by a WINDOW clause, which the top-level check below finds.
+    if any(
+        (words[idx] in _AGGREGATE_FUNCTIONS and not _is_punct(body, idx - 1, ".") or words[idx] == "OVER")
+        and _is_punct(body, idx + 1, "(")
+        for idx in select_list
+    ):
+        return True
+    comma_joins = _comma_relation_indexes(body)
+    return any(
+        depths[idx] == 0 and (words[idx] in _TRANSFORM_CLAUSES or idx in comma_joins)
+        for idx in range(from_idx, len(body))
     )
 
 
 _QUERY_STARTS = frozenset({"WITH", "SELECT", "FROM", "VALUES"})
+# Block tags whose body is not model SQL: `{% set x %}...{% endset %}` captures text into a variable, and
+# macro and call bodies render only where they are called.
+_NON_OUTPUT_BLOCK = re.compile(rb"\{%[-+]?\s*(?:(set)\s+[\w.,\s]+?[-+]?%\}|(macro|call)\b|(endset|endmacro|endcall)\b)")
+_CONFIG_CALL = re.compile(rb"\{\{[-+]?\s*config\s*\(")
 
 
 def is_query_model(data: bytes, dialect: str | None = None) -> bool:
-    """Whether a model's SQL, with Jinja masked, starts like a query (``with``, ``select``, ``from``,
-    ``values`` or ``(``). DDL-bodied materializations such as Snowflake semantic views do not. A model
-    whose source cannot be masked counts as a query, so its own refusal is reported."""
+    """Whether a model may be a query, so scan reads it; False only for DDL-bodied models such as Snowflake
+    semantic views (`TABLES(...)`).
+
+    The first SQL word outside Jinja must be ``with``, ``select``, ``from`` or ``values`` (or the SQL starts
+    with ``(``), skipping comments and the bodies of ``{% set %}`` blocks, macros and calls. A model whose SQL
+    starts after a Jinja expression other than ``config()`` counts as a query too, since the expression may
+    render its start, and so does a model whose source cannot be masked, so its own refusal is reported.
+    """
     try:
         masked = mask_jinja(decode_source(data), reject_sentinel_names=False)
     except SourceParseError:
         return True
-    first = next(iter(_significant(tokenize_masked(masked.masked_text, dialect))), None)
-    if first is None:
+    hidden: list[tuple[int, int]] = []  # byte ranges of non-output block bodies
+    open_blocks: list[int] = []
+    for jinja in masked.jinja_spans:
+        tag = _NON_OUTPUT_BLOCK.match(jinja.text) if jinja.kind == "statement" else None
+        if tag is None:
+            continue
+        if tag.group(3) is None:
+            open_blocks.append(jinja.span.end_byte)
+        else:  # a stray end tag hides nothing
+            hidden.append((open_blocks.pop() if open_blocks else jinja.span.start_byte, jinja.span.start_byte))
+    char_to_byte = masked.decoded.char_to_byte
+    first = next(
+        (
+            token
+            for token in _significant(tokenize_masked(masked.masked_text, dialect))
+            if not any(start <= char_to_byte[token.start] < end for start, end in hidden)
+        ),
+        None,
+    )
+    if first is None or (first.kind == "punct" and first.text == "("):
         return True
-    return first.text == "(" if first.kind == "punct" else first.text.upper() in _QUERY_STARTS
+    if first.kind == "word" and first.text.upper() in _QUERY_STARTS:
+        return True
+    return any(
+        jinja.kind == "expression"
+        and jinja.span.end_byte <= char_to_byte[first.start]
+        and not _CONFIG_CALL.match(jinja.text)
+        for jinja in masked.jinja_spans
+    )
 
 
 def describe_call(call: RefCall) -> str:
