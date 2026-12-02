@@ -28,7 +28,7 @@ Codes are never renamed within a JSON `schema_version`.
 **What to do:** run `check` on the model.
 
 ### TRANSFORM_SHARES_UPSTREAM
-**Seen in:** `scan` findings, as information (`"severity": "info"`), which `--fail-on finding` never counts. Two or more CTEs read the same `ref()` or `source()`, but at most one of them imports it: the others transform it, with a join, `group by` or an aggregate, a window (`over`, `qualify`), `distinct`, a set operation or a row limit. A subquery inside a filter doesn't make an import a transformation. That is not a duplicate import, so there is nothing to merge. `cte_names` lists every CTE that reads the relation, and `line` points at the first transformation.
+**Seen in:** `scan` findings, as information (`"severity": "info"`), which `--fail-on finding` never counts. Two or more CTEs read the same `ref()` or `source()`, but at most one of them imports it: the others transform it, with a join, `group by` or a top-level aggregate or window in that CTE's select list, `qualify`, `distinct`, a set operation or a row limit. A nested aggregate or window does not make the outer CTE a transformation. A subquery inside a filter doesn't make an import a transformation. That is not a duplicate import, so there is nothing to merge. `cte_names` lists every CTE that reads the relation, and `line` points at the first transformation.
 **What to do:** nothing, unless the transformation could read the import CTE instead of the relation.
 
 ### SCHEMA_MISMATCH

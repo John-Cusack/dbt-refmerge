@@ -978,11 +978,11 @@ _AGGREGATE_FUNCTIONS = frozenset(
 def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
     """Whether a CTE transforms what it reads, so it is not an import even of the relation it reads.
 
-    A transformation is `select distinct` or `select top n`; an aggregate call or a window (`over`) in the
-    select list; or, at the top level after FROM, a join, a second relation, `group by`, `having`, `qualify`,
-    a set operation or a row limit. A supported import never is one. Anything else, such as a filtered,
-    aliased or cast import, `select *`, or a subquery in a filter, counts as an import written in a shape
-    dbt-refmerge cannot merge, which keeps a duplicate fail closed.
+    A transformation is `select distinct` or `select top n`; an aggregate call or a window (`over`) at the
+    top level of the select list; or, at the top level after FROM, a join, a second relation, `group by`,
+    `having`, `qualify`, a set operation or a row limit. A supported import never is one. Anything else, such
+    as a filtered, aliased or cast import, `select *`, or a subquery in a filter, counts as an import written
+    in a shape dbt-refmerge cannot merge, which keeps a duplicate fail closed.
     """
     if cte.ref_call is not None:
         return False
@@ -1006,7 +1006,8 @@ def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
         return True
     # A named window (`over w`) is defined by a WINDOW clause, which the top-level check below finds.
     if any(
-        (words[idx] in _AGGREGATE_FUNCTIONS and not _is_punct(body, idx - 1, ".") or words[idx] == "OVER")
+        depths[idx] == 0
+        and (words[idx] in _AGGREGATE_FUNCTIONS and not _is_punct(body, idx - 1, ".") or words[idx] == "OVER")
         and _is_punct(body, idx + 1, "(")
         for idx in select_list
     ):

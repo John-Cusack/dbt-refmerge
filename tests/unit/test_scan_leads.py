@@ -381,6 +381,24 @@ def test_a_duplicate_import_next_to_a_transform_stays_a_failing_finding(second_i
     )
 
 
+def test_scalar_subquery_aggregate_does_not_hide_duplicate_import():
+    raw = (
+        b"with a as (select k from {{ ref('x') }}),\n"
+        b"b as (select k, (select max(1) from {{ this }}) as m from {{ ref('x') }}),\n"
+        b"c as (select k, count(*) as n from {{ ref('x') }} group by 1)\n"
+        b"select * from a join b using (k) join c using (k)\n"
+    )
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "upper", "snowflake")
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.severity, finding.cte_names) == (
+        (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+        FindingSeverity.FINDING,
+        ("a", "b"),
+    )
+
+
 def test_two_transforms_over_one_relation_are_information_too():
     raw = (
         b"with by_day as (select order_day, count(*) as n from {{ ref('stg_orders') }} group by 1)\n"
