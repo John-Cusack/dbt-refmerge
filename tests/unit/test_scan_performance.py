@@ -1,13 +1,17 @@
 """Smoke test: scan stays fast on a project the size of a large production one (synthetic models)."""
 
 import time
+from collections.abc import Callable
 
 from dbt_refmerge.config import AppConfig
 from dbt_refmerge.orchestrator import RefmergeService, ScanRequest
 
 MODELS = 1_000
-# Generous for slow CI runners: about 3 s locally. A regression to per-model quadratic work blows through it.
-BUDGET_SECONDS = 30.0
+REFERENCE_ITERATIONS = 1_000_000
+REFERENCE_RUNS = 3
+# Local CPython 3.13 measured a best-of-three ratio of 43.6; 88 gives about 2x headroom,
+# while a 3x scan slowdown exceeds the normalized budget.
+NORMALIZED_BUDGET_MULTIPLIER = 88.0
 
 
 def _model(index: int) -> str:
@@ -34,13 +38,34 @@ def _model(index: int) -> str:
     )
 
 
+def _reference_workload() -> int:
+    result = 0
+    for value in range(REFERENCE_ITERATIONS):
+        result = (result + value * 17) % 1_000_003
+    return result
+
+
+def _best_elapsed(run: Callable[[], object]) -> float:
+    elapsed = []
+    for _ in range(REFERENCE_RUNS):
+        started = time.perf_counter()
+        run()
+        elapsed.append(time.perf_counter() - started)
+    return min(elapsed)
+
+
 def test_scan_of_a_thousand_models_stays_fast(make_project):
     root = make_project({f"models/area_{i % 20}/model_{i}.sql": _model(i) for i in range(MODELS)})
     config = AppConfig(project_dir=root, adapter="snowflake")
 
-    started = time.perf_counter()
-    findings = RefmergeService().scan(ScanRequest(config=config)).findings
-    elapsed = time.perf_counter() - started
+    def scan_once():
+        findings = RefmergeService().scan(ScanRequest(config=config)).findings
+        assert len({f.source_path for f in findings}) == MODELS
 
-    assert len({f.source_path for f in findings}) == MODELS  # every model is a lead, so none was skipped
-    assert elapsed < BUDGET_SECONDS, f"scan of {MODELS} models took {elapsed:.1f}s"
+    reference_elapsed = _best_elapsed(_reference_workload)
+    scan_elapsed = _best_elapsed(scan_once)
+
+    assert scan_elapsed < NORMALIZED_BUDGET_MULTIPLIER * reference_elapsed, (
+        f"scan/reference ratio was {scan_elapsed / reference_elapsed:.1f}; "
+        f"budget multiplier is {NORMALIZED_BUDGET_MULTIPLIER:.1f}"
+    )

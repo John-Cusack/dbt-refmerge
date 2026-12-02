@@ -337,18 +337,18 @@ class RefmergeService:
         dialect = spec.sqlglot_dialect
         for path in sorted(files):
             data = path.read_bytes()
-            if not is_query_model(data, dialect):
-                continue  # e.g. a semantic view: DDL, not a query, so there are no imports to read
+            try:
+                parsed_source = parse_source_model(data, fold_unquoted=spec.fold_unquoted, dialect=dialect)
+            except RefmergeError:
+                parsed_source = None
+                if not is_query_model(data, dialect):
+                    continue  # e.g. a semantic view: DDL, not a query, so there are no imports to read
             rel = path.relative_to(project_dir).as_posix()
             uid = nodes_by_path.get(rel, f"model.{path.stem}")
             finding = detect_source_duplicates(data, manifest, uid, path, spec.fold_unquoted, dialect)
             if finding is not None:
                 findings.append(finding)
-            try:
-                parsed_source = parse_source_model(data, fold_unquoted=spec.fold_unquoted, dialect=dialect)
-                prunings = plan_pruning(parsed_source, dialect)
-            except RefmergeError:
-                prunings = ()
+            prunings = plan_pruning(parsed_source, dialect) if parsed_source is not None else ()
             if prunings:
                 pruned_names = {pruning.cte_identity for pruning in prunings}
                 pruned = [cte for cte in parsed_source.ctes if cte.identifier.identity.value in pruned_names]

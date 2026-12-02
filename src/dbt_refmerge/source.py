@@ -979,10 +979,11 @@ def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
     """Whether a CTE transforms what it reads, so it is not an import even of the relation it reads.
 
     A transformation is `select distinct` or `select top n`; an aggregate call or a window (`over`) at the
-    top level of the select list; or, at the top level after FROM, a join, a second relation, `group by`,
-    `having`, `qualify`, a set operation or a row limit. A supported import never is one. Anything else, such
-    as a filtered, aliased or cast import, `select *`, or a subquery in a filter, counts as an import written
-    in a shape dbt-refmerge cannot merge, which keeps a duplicate fail closed.
+    top level of the select list; or, outside a Jinja ``if`` block at the top level after FROM, a join, a
+    second relation, `group by`, `having`, `qualify`, a set operation or a row limit. Transform evidence inside
+    Jinja ``if`` blocks does not count. A supported import never is one. Anything else, such as a filtered,
+    aliased or cast import, `select *`, or a subquery in a filter, counts as an import written in a shape
+    dbt-refmerge cannot merge, which keeps a duplicate fail closed.
     """
     if cte.ref_call is not None:
         return False
@@ -1000,13 +1001,28 @@ def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
         depth += _is_punct([token], 0, "(")
     from_idx = next((idx for idx, word in enumerate(words) if word == "FROM" and depths[idx] == 0), len(body))
     select_list = range(1, from_idx)
+    conditional_ranges: list[tuple[int, int]] = []
+    open_ifs: list[int] = []
+    for jinja in model.masked.jinja_spans:
+        if jinja.kind != "statement":
+            continue
+        if re.match(rb"\{%[-+]?\s*if\b", jinja.text):
+            open_ifs.append(jinja.span.end_byte)
+        elif re.match(rb"\{%[-+]?\s*endif\b", jinja.text) and open_ifs:
+            conditional_ranges.append((open_ifs.pop(), jinja.span.start_byte))
+
+    def inside_conditional(idx: int) -> bool:
+        token_byte = model.decoded.char_to_byte[body[idx].start]
+        return any(start <= token_byte < end for start, end in conditional_ranges)
+
     # `select top 10` / `select top (n)`, but not a column named `top`.
     top_n = _is_word(body, 1, "TOP") and len(body) > 2 and (body[2].text == "(" or body[2].text.isdigit())
-    if _is_word(body, 1, "DISTINCT") or top_n:
+    if len(body) > 1 and not inside_conditional(1) and (_is_word(body, 1, "DISTINCT") or top_n):
         return True
     # A named window (`over w`) is defined by a WINDOW clause, which the top-level check below finds.
     if any(
         depths[idx] == 0
+        and not inside_conditional(idx)
         and (words[idx] in _AGGREGATE_FUNCTIONS and not _is_punct(body, idx - 1, ".") or words[idx] == "OVER")
         and _is_punct(body, idx + 1, "(")
         for idx in select_list
@@ -1014,7 +1030,9 @@ def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
         return True
     comma_joins = _comma_relation_indexes(body)
     return any(
-        depths[idx] == 0 and (words[idx] in _TRANSFORM_CLAUSES or idx in comma_joins)
+        depths[idx] == 0
+        and not inside_conditional(idx)
+        and (words[idx] in _TRANSFORM_CLAUSES or idx in comma_joins)
         for idx in range(from_idx, len(body))
     )
 

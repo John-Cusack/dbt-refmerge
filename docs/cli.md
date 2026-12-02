@@ -47,7 +47,7 @@ Strings and comments are read with the dialect's own rules: backslash escapes in
 
 Some leads are information only (`info` in the output), and `--fail-on finding` never counts them:
 
-- CTEs that transform a relation another CTE imports, reported as `TRANSFORM_SHARES_UPSTREAM`. A CTE is a transformation when it selects `distinct` or `top n`, calls an aggregate or a window (`over`) at the top level of its select list, or has a join, a second relation, `group by`, `having`, `qualify`, a set operation or a row limit after its `from`. A nested aggregate or window doesn't count: a filtered, aliased or cast import is still an import, and two imports of one relation stay a finding.
+- CTEs that transform a relation another CTE imports, reported as `TRANSFORM_SHARES_UPSTREAM`. A CTE is a transformation when it selects `distinct` or `top n`, calls an aggregate or a window (`over`) at the top level of its select list, or has a join, a second relation, `group by`, `having`, `qualify`, a set operation or a row limit after its `from`. A nested aggregate or window doesn't count, and transform evidence inside Jinja `{% if %}` blocks is ignored: a filtered, aliased or cast import is still an import, and two imports of one relation stay a finding.
 - A model whose CTE list `scan` can't parse (for example `WITH RECURSIVE`, or a CTE column list), reported only when it names the same relation in two literal `ref()`/`source()` calls. Its reason code is the parser's, usually `UNSUPPORTED_IMPORT_SHAPE`, or `JINJA_BRANCH_CTE` for a CTE defined in both branches of a Jinja `if`, and the parser's message is in the JSON `detail`.
 
 A model can have two leads: one for duplicate imports and one for column pruning.

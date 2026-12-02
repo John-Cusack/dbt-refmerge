@@ -150,6 +150,35 @@ def test_scan_skips_a_non_query_model_even_when_its_columns_could_be_pruned(make
     assert _scan(root) == ()
 
 
+@pytest.mark.parametrize(
+    "header",
+    [
+        "{% call set_sql_header(config) %}\ncreate or replace temporary function to_bool(s varchar) returns boolean "
+        "as 'lower(s) = ''yes''';\n{%- endcall %}\n",
+        "{%- call statement('cols', fetch_result=True) -%} show columns in table {{ ref('events') }} {%- endcall -%}\n",
+    ],
+    ids=["set-sql-header", "statement-call"],
+)
+def test_scan_keeps_query_models_after_jinja_call_blocks(make_project, header):
+    body = (
+        "{{ config(materialized='table') }}\n"
+        + header
+        + "with a as (select id, ts from {{ ref('events') }})\n"
+        + ", b as (select id, amount from {{ ref('events') }})\n"
+        + "select a.id, a.ts, b.amount from a join b on a.id = b.id\n"
+    )
+    root = make_project({"models/m.sql": body})
+
+    findings = _scan(root)
+
+    assert len(findings) == 1
+    assert (findings[0].reason_codes, findings[0].severity, findings[0].cte_names) == (
+        (ReasonCode.NEEDS_COMPILED_ANALYSIS,),
+        FindingSeverity.FINDING,
+        ("a", "b"),
+    )
+
+
 # ---------------------------------------------------------------- Jinja branch scoping (R1)
 
 BRANCHED = """with src as (select * from {{ ref('events') }})
@@ -396,6 +425,97 @@ def test_scalar_subquery_aggregate_does_not_hide_duplicate_import():
         (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
         FindingSeverity.FINDING,
         ("a", "b"),
+    )
+
+
+def test_incremental_scalar_aggregate_does_not_hide_duplicate_import():
+    raw = (
+        b"with a as (select id::int as id, ts from {{ ref('events') }} "
+        b"{% if is_incremental() %} where ts > (select max(ts) from {{ this }}) {% endif %}),\n"
+        b"b as (select id::int as id, amount from {{ ref('events') }} "
+        b"{% if is_incremental() %} where ts > (select max(ts) from {{ this }}) {% endif %})\n"
+        b"select a.id, a.ts, b.amount from a join b on a.id = b.id\n"
+    )
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "upper", "snowflake")
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.severity, finding.cte_names) == (
+        (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+        FindingSeverity.FINDING,
+        ("a", "b"),
+    )
+
+
+def test_conditional_limit_does_not_hide_duplicate_import():
+    raw = (
+        b"with a as (select k from {{ ref('x') }} "
+        b"{% if target.name == 'dev' %} limit 100 {% endif %}),\n"
+        b"b as (select k from {{ ref('x') }})\n"
+        b"select * from a join b using (k)\n"
+    )
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "upper", "snowflake")
+
+    assert finding is not None
+    assert (finding.severity, finding.cte_names) == (FindingSeverity.FINDING, ("a", "b"))
+    assert finding.reason_codes != (ReasonCode.TRANSFORM_SHARES_UPSTREAM,)
+
+
+@pytest.mark.parametrize(
+    ("clause", "suffix"),
+    [
+        ("JOIN", "join other as o on o.k = src.k"),
+        ("GROUP", "group by k"),
+        ("HAVING", "group by k having count(*) > 0"),
+        ("QUALIFY", "qualify row_number() over (order by k) = 1"),
+        ("WINDOW", "window w as (partition by k)"),
+        ("UNION", "union all select 1"),
+        ("INTERSECT", "intersect select 1"),
+        ("EXCEPT", "except select 1"),
+        ("MINUS", "minus select 1"),
+        ("LIMIT", "limit 10"),
+        ("FETCH", "fetch first 10 rows only"),
+        ("PIVOT", "pivot (sum(k) for k in (1))"),
+        ("UNPIVOT", "unpivot (v for k in (a, b))"),
+        ("LATERAL", "lateral flatten(input => array_construct(k)) f"),
+        (
+            "MATCH_RECOGNIZE",
+            "match_recognize (order by k measures match_number() as m one row per match pattern (x) define x as true)",
+        ),
+    ],
+    ids=[
+        "join",
+        "group",
+        "having",
+        "qualify",
+        "window",
+        "union",
+        "intersect",
+        "except",
+        "minus",
+        "limit",
+        "fetch",
+        "pivot",
+        "unpivot",
+        "lateral",
+        "match-recognize",
+    ],
+)
+def test_every_top_level_transform_clause_is_informational(clause, suffix):
+    raw = (
+        f"with src as (select k from {{{{ ref('x') }}}}),\n"
+        f"other as (select k from {{{{ ref('x') }}}} {suffix})\n"
+        "select * from src join other using (k)\n"
+    ).encode()
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "upper", "snowflake")
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.severity, finding.cte_names) == (
+        (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
+        FindingSeverity.INFO,
+        ("src", "other"),
     )
 
 
