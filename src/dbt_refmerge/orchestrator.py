@@ -349,7 +349,7 @@ class RefmergeService:
             if finding is not None:
                 findings.append(finding)
             prunings = plan_pruning(parsed_source, dialect) if parsed_source is not None else ()
-            if prunings:
+            if prunings and parsed_source is not None:
                 pruned_names = {pruning.cte_identity for pruning in prunings}
                 pruned = [cte for cte in parsed_source.ctes if cte.identifier.identity.value in pruned_names]
                 call = cte_relation(parsed_source, pruned[0])

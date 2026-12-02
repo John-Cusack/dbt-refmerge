@@ -1049,9 +1049,7 @@ def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
             subquery_depth += is_subquery
     comma_joins = _comma_relation_indexes(body)
     return any(
-        depths[idx] == 0
-        and not inside_conditional(idx)
-        and (words[idx] in _TRANSFORM_CLAUSES or idx in comma_joins)
+        depths[idx] == 0 and not inside_conditional(idx) and (words[idx] in _TRANSFORM_CLAUSES or idx in comma_joins)
         for idx in range(from_idx, len(body))
     )
 
