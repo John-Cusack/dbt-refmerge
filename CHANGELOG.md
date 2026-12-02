@@ -8,9 +8,8 @@ New reason codes (`scan` findings):
   produce an `UNSUPPORTED_IMPORT_SHAPE` finding; the lead names every CTE that reads the relation. A filtered,
   aliased or cast import, including one filtered by a subquery, is still an import, and two imports of one
   relation stay a finding.
-- `JINJA_BRANCH_CTE`: a CTE defined in both branches of a Jinja `{% if %}`/`{% else %}` (or `elif`,
-  `for`/`else`) is no longer reported as a duplicate CTE name. It is also the `check` refusal code for such
-  models.
+- `JINJA_BRANCH_CTE`: a CTE defined in both branches of a Jinja `{% if %}`/`{% else %}` (or `elif`) is no
+  longer reported as a duplicate CTE name. It is also the `check` refusal code for such models.
 
 New `info` severity:
 - Scan leads now have a severity, `finding` or `info`. `--fail-on finding` (the pre-commit default) exits 2

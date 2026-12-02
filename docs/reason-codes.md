@@ -59,7 +59,7 @@ In `scan`, a finding with this code names two or more CTEs that import one relat
 **What to do:** merge by hand, or reshape the imports into plain column lists and run `check` again.
 
 ### JINJA_BRANCH_CTE
-**Status:** `unverifiable`; also seen in `scan` findings, as information. A CTE is defined in two branches of one Jinja block, such as `{% if is_incremental() %}` and its `{% else %}`. Only one branch is ever compiled, so this is not a duplicate CTE name, but dbt-refmerge reads the source with both branches present and doesn't analyze such a model. `scan` reports it only when the model also names one relation in two literal `ref()`/`source()` calls.
+**Status:** `unverifiable`; also seen in `scan` findings, as information. A CTE is defined in two branches of one Jinja `{% if %}` block, such as `{% if is_incremental() %}` and its `{% else %}`. Only one branch is ever compiled, so this is not a duplicate CTE name, but dbt-refmerge reads the source with both branches present and doesn't analyze such a model. Loop bodies and their `{% else %}` blocks are not treated as alternatives. `scan` reports this only when the model also names one relation in two literal `ref()`/`source()` calls.
 **What to do:** nothing is required. To have the imports analyzed, define the CTE once and branch inside it.
 
 ### DIFFERENT_PREDICATE

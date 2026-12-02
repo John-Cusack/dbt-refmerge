@@ -516,30 +516,41 @@ _BRANCH_TAG = re.compile(rb"\{%[-+]?\s*(if|for|elif|else|endif|endfor)\b")
 
 
 def _branch_path(masked: MaskedSource, byte_offset: int) -> dict[int, int] | None:
-    """The Jinja ``if``/``for`` blocks open at ``byte_offset``, as {block number: branch number}.
+    """The Jinja ``if`` blocks open at ``byte_offset``, as {block number: branch number}.
 
-    Branch 0 is the block's body; each ``elif``/``else`` starts the next branch. None when the tags do not
-    nest, since then no branch can be told apart.
+    Loops are tracked to attribute their ``else`` tags, but are not alternatives. Branch 0 is an ``if``
+    block's body; each ``elif``/``else`` starts the next branch. None when tags do not nest.
     """
-    stack: list[tuple[int, int]] = []  # (block number, branch number), innermost last
+    stack: list[tuple[int, int, bytes]] = []  # (block number, branch number, block kind), innermost last
     blocks = 0
     for jinja in masked.jinja_spans:
         if jinja.span.start_byte >= byte_offset:
             break
         tag = _BRANCH_TAG.match(jinja.text) if jinja.kind == "statement" else None
         keyword = tag.group(1) if tag else b""
-        if keyword in (b"if", b"for"):
-            stack.append((blocks, 0))
+        if keyword == b"if":
+            stack.append((blocks, 0, b"if"))
             blocks += 1
-        elif keyword in (b"elif", b"else"):
+        elif keyword == b"for":
+            stack.append((blocks, 0, b"for"))
+            blocks += 1
+        elif keyword == b"elif":
+            if not stack or stack[-1][2] != b"if":
+                return None
+            block, branch, kind = stack[-1]
+            stack[-1] = (block, branch + 1, kind)
+        elif keyword == b"else":
             if not stack:
                 return None
-            stack[-1] = (stack[-1][0], stack[-1][1] + 1)
+            block, branch, kind = stack[-1]
+            if kind == b"if":
+                stack[-1] = (block, branch + 1, kind)
         elif keyword in (b"endif", b"endfor"):
-            if not stack:
+            expected_kind = b"if" if keyword == b"endif" else b"for"
+            if not stack or stack[-1][2] != expected_kind:
                 return None
             stack.pop()
-    return dict(stack)
+    return {block: branch for block, branch, kind in stack if kind == b"if"}
 
 
 def _in_alternative_branches(masked: MaskedSource, first_byte: int, second_byte: int) -> bool:

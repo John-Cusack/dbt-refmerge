@@ -205,9 +205,9 @@ def test_a_cte_defined_in_both_branches_of_a_jinja_if_is_not_a_duplicate_cte_nam
         "{% if a %}\n, base as (select 1)\n{% elif b %}\n, base as (select 2)\n{% endif %}",
         "{%- if a -%}\n, base as (select 1)\n{%- else -%}\n, base as (select 2)\n{%- endif -%}",
         "{% if a %}{% if b %}\n, base as (select 1)\n{% endif %}{% else %}\n, base as (select 2)\n{% endif %}",
-        "{% for x in xs %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endfor %}",
+        "{% for x in xs %}{% if x %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endif %}{% endfor %}",
     ],
-    ids=["elif", "whitespace-control", "nested", "for-else"],
+    ids=["elif", "whitespace-control", "nested", "if-else-inside-for"],
 )
 def test_jinja_alternatives_are_recognized_in_every_block_form(branches):
     with pytest.raises(SourceParseError) as exc_info:
@@ -225,12 +225,21 @@ def test_jinja_alternatives_are_recognized_in_every_block_form(branches):
         "{% if a %}\n, base as (select 1)\n{% else %}{% endif %}\n, base as (select 2)",
         "{% endif %}{% if a %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endif %}",
         "{% else %}{% if a %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endif %}",
+        "{% for x in xs %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endfor %}",
+        "{% if a %}{% for x in xs %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endfor %}{% endif %}",
     ],
-    ids=["copy-paste", "same-branch", "separate-blocks", "after-the-block", "unbalanced-endif", "unbalanced-else"],
+    ids=[
+        "copy-paste",
+        "same-branch",
+        "separate-blocks",
+        "after-the-block",
+        "unbalanced-endif",
+        "unbalanced-else",
+        "for-else",
+        "for-else-inside-if",
+    ],
 )
 def test_other_repeated_cte_names_stay_duplicate_cte_names(definitions):
-    # Only a proper if/else pair makes two definitions alternatives; with unbalanced tags the branches
-    # can't be told apart, so the repeat stays a duplicate (fail closed).
     with pytest.raises(SourceParseError) as exc_info:
         parse_source_model(f"with src as (select 1)\n{definitions}\nselect 1 from base".encode())
 
