@@ -1,5 +1,5 @@
 name: dbt-refmerge scan
-description: Annotate pull requests where dbt models have duplicate imports or can select fewer import columns.
+description: Annotate duplicate imports, import column pruning opportunities, and informational scan leads.
 author: John Cusack
 branding:
   icon: git-merge
@@ -15,7 +15,7 @@ inputs:
       .dbt-refmerge.toml or profiles.yml names it.
     default: ""
   fail-on:
-    description: "`finding` fails the step when there are leads; `never` (the default) only annotates."
+    description: "`finding` fails the step when a non-informational lead exists; `never` (the default) only annotates."
     default: never
   package:
     description: The pip requirement to install, for example dbt-refmerge==0.2.0. Requires 0.2.0 or later.

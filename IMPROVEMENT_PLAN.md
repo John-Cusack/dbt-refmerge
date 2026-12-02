@@ -94,12 +94,12 @@ Found and fixed along the way:
 - **Done when:** `pre-commit try-repo` runs the hook against a sample project.
 
 **C2. `scan --format github`.**
-- **What:** emit GitHub workflow commands (`::warning file=…,line=…,title=…::…`), one per lead, at the line of the first duplicated CTE, so leads appear inline on pull requests.
+- **What:** emit GitHub workflow annotations at each lead's line: warnings for findings and notices for informational leads, so scan results appear inline on pull requests.
 - **Flag changes:** `--format text|json|github`. `--json` stays as a shorthand for `--format json`.
 - **Done when:** unit tests cover escaping of `%`, `:` and `,` in paths and messages, and the line numbers.
 
 **C3. Reusable GitHub Action.**
-- **What:** a composite `action.yml` in the repository root. It installs dbt-refmerge (a pip requirement, `dbt-refmerge` by default) into its own virtual environment, leaving the job's Python alone. It then runs `scan --format github` with a configurable project directory, adapter and `fail-on` (`never` by default, so it only annotates), and reports the number of leads as the `findings` output.
+- **What:** a composite `action.yml` in the repository root. It installs dbt-refmerge (a pip requirement, `dbt-refmerge` by default) into its own virtual environment, leaving the job's Python alone. It then runs `scan --format github` with a configurable project directory, adapter and `fail-on` (`never` by default, so it only annotates), and reports the number of warning annotations as the `findings` output; informational notices are not counted.
 - **Done when:** a CI job runs the action from the checkout against a sample project and checks the annotation output.
 
 **C4. `python -m dbt_refmerge`.**

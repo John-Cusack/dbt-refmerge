@@ -99,7 +99,7 @@ pull request check (both need 0.2.0 or later; column pruning needs 0.3.0 or late
 ```
 
 ```yaml
-# a GitHub Actions step: annotates duplicate imports and column-pruning leads
+# a GitHub Actions step: annotates scan leads and informational notices
 - uses: John-Cusack/dbt-refmerge@v0.3.0
   with:
     adapter: snowflake

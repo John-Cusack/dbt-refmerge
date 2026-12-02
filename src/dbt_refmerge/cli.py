@@ -118,7 +118,7 @@ def scan(
     debug: bool | None = typer.Option(None, "--debug", show_default=False),
 ) -> None:
     """List duplicate imports and column pruning opportunities from source files."""
-    if json_ and format_ not in (None, OutputFormat.JSON):
+    if json_ and format_ is not None and format_ is not OutputFormat.JSON:
         _fail("configuration error", ValueError(f"--json conflicts with --format {format_.value}"), debug=False)
     config = _load(
         project_dir,

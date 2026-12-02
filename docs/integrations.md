@@ -56,7 +56,7 @@ jobs:
 |---|---|---|
 | `project-dir` | `.` | The dbt project, relative to the repository root. |
 | `adapter` | from configuration | The dialect; see [adapters](configuration.md#adapters). |
-| `fail-on` | `never` | `finding` fails the step when there are leads. |
+| `fail-on` | `never` | `finding` fails the step when a non-informational lead exists. |
 | `package` | `dbt-refmerge` | The pip requirement to install, e.g. `dbt-refmerge==0.3.0`. |
 | `python-version` | `3.12` | The Python that runs dbt-refmerge. It is installed alongside, and doesn't change the job's own Python. |
 
@@ -72,7 +72,7 @@ Any CI system can run `scan` directly:
 
 ```bash
 pip install dbt-refmerge
-dbt-refmerge scan --project-dir transform --fail-on finding          # exit 2 when there are leads
+dbt-refmerge scan --project-dir transform --fail-on finding          # exit 2 when a non-informational lead exists
 dbt-refmerge scan --project-dir transform --json > dbt-refmerge.json   # for your own reporting
 ```
 
