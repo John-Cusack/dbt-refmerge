@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -306,21 +307,73 @@ class Token:
     end: int
 
 
-_TOKEN_RE = re.compile(
-    r"(?P<space>\s+)"
-    r"|(?P<comment>--[^\n]*|/\*.*?\*/)"
-    r"|(?P<string>'(?:[^']|'')*'?|\"(?:[^\"]|\"\")*\"?|`(?:[^`]|``)*`?)"
-    r"|(?P<word>__r\d+__|[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_$\u0080-\uFFFF]*)"
-    r"|(?P<punct>.)",
-    flags=re.DOTALL,
-)
+def _token_re(
+    line_comments: tuple[str, ...] = ("--",),
+    backslash_quotes: str = "",
+    dollar_strings: Literal["", "raw", "tagged"] = "",
+) -> re.Pattern[str]:
+    """The masked-SQL tokenizer for one dialect's lexical rules.
+
+    ``line_comments`` are the markers that start a comment running to the end of the line.
+    ``backslash_quotes`` lists the string quote characters inside which a backslash escapes the next
+    character. ``dollar_strings`` is "raw" for Snowflake's ``$$...$$`` and "tagged" for PostgreSQL's
+    ``$tag$...$tag$``; neither escapes anything inside.
+    """
+
+    def quoted(quote: str) -> str:
+        q = re.escape(quote)
+        if quote in backslash_quotes:
+            return rf"{q}(?:[^{q}\\]|{q}{q}|\\.)*(?:{q}|\\?\Z)"
+        return rf"{q}(?:[^{q}]|{q}{q})*{q}?"
+
+    comments = [re.escape(marker) + r"[^\n]*" for marker in sorted(line_comments, key=len, reverse=True)]
+    comments.append(r"/\*.*?\*/")
+    strings = [quoted("'"), quoted('"'), quoted("`")]
+    if dollar_strings == "raw":
+        strings.insert(0, r"\$\$.*?\$\$")
+    elif dollar_strings == "tagged":
+        # The tag group always takes part (possibly empty): a backreference to a group that didn't never matches.
+        strings.insert(0, r"\$(?P<dollar_tag>(?:[A-Za-z_][A-Za-z0-9_]*)?)\$.*?\$(?P=dollar_tag)\$")
+    return re.compile(
+        r"(?P<space>\s+)"
+        rf"|(?P<comment>{'|'.join(comments)})"
+        rf"|(?P<string>{'|'.join(strings)})"
+        r"|(?P<word>__r\d+__|[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_$\u0080-\uFFFF]*)"
+        r"|(?P<punct>.)",
+        flags=re.DOTALL,
+    )
 
 
-def tokenize_masked(masked_text: str) -> list[Token]:
-    # Every char matches some group, so the tokens tile the text.
+_TOKEN_RE = _token_re()
+
+
+@functools.cache
+def _dialect_token_re(dialect: str) -> re.Pattern[str]:
+    """The tokenizer for a sqlglot dialect: its line comments (Snowflake ``//``, BigQuery ``#``), backslash
+    escapes in strings (Snowflake ``'it\\'s'``) and dollar-quoted strings, as sqlglot's tokenizer lexes them."""
+    from sqlglot.dialects.dialect import Dialect
+
+    tokenizer = Dialect.get_or_raise(dialect).tokenizer_class
+    escapes_backslash = "\\" in tokenizer.STRING_ESCAPES
+    string_quotes = {quote for quote in tokenizer.QUOTES if isinstance(quote, str)}
+    return _token_re(
+        line_comments=tuple(marker for marker in tokenizer.COMMENTS if isinstance(marker, str)),
+        backslash_quotes="".join(sorted(string_quotes & {"'", '"'})) if escapes_backslash else "",
+        dollar_strings=(
+            "raw" if "$$" in tokenizer.RAW_STRINGS else "tagged" if "$" in tokenizer.HEREDOC_STRINGS else ""
+        ),
+    )
+
+
+def tokenize_masked(masked_text: str, dialect: str | None = None) -> list[Token]:
+    """Tokens of masked SQL. Without a dialect, only ``--`` and ``/* */`` comments and quote-doubling
+    escapes are known; pass the sqlglot dialect to lex the warehouse's own strings and comments."""
+    pattern = _TOKEN_RE if dialect is None else _dialect_token_re(dialect)
+    # Every char matches some group, so the tokens tile the text. lastgroup is the outermost group that
+    # matched, which closes last, so a dollar-quote tag group never names the token.
     return [
         Token(kind=m.lastgroup or "punct", text=m.group(), start=m.start(), end=m.end())
-        for m in _TOKEN_RE.finditer(masked_text)
+        for m in pattern.finditer(masked_text)
     ]
 
 
@@ -368,15 +421,20 @@ class ParsedSourceModel:
     nested_names: frozenset[str] = frozenset()
     sentinel_to_span: dict[str, SourceSpan] = field(default_factory=dict)
     fold_unquoted: FoldRule = "lower"
+    dialect: str | None = None
 
 
 _MAIN_QUERY_KEYWORDS = frozenset({"SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "TABLE", "VALUES"})
 
 
-def parse_source_model(data: bytes, *, fold_unquoted: FoldRule = "lower") -> ParsedSourceModel:
+def parse_source_model(
+    data: bytes, *, fold_unquoted: FoldRule = "lower", dialect: str | None = None
+) -> ParsedSourceModel:
+    """Split a model's top-level CTE list. ``dialect`` (sqlglot's name) sets how strings and comments are
+    lexed; without it only ANSI ``--``/``/* */`` comments and quote-doubling escapes are known."""
     decoded = decode_source(data)
     masked = mask_jinja(decoded)
-    tokens = tokenize_masked(masked.masked_text)
+    tokens = tokenize_masked(masked.masked_text, dialect)
     sig = _significant(tokens)
     # The CTE list follows the first WITH, unless a SELECT comes first.
     with_idx = next(
@@ -384,7 +442,7 @@ def parse_source_model(data: bytes, *, fold_unquoted: FoldRule = "lower") -> Par
         None,
     )
     ctes: list[SourceCTE] = []
-    seen_identities: set[str] = set()
+    seen_identities: dict[str, Token] = {}
     pos = len(sig) if with_idx is None or not _is_word(sig, with_idx, "WITH") else with_idx + 1
     # A main-query keyword (or the end) right after WITH or a comma ends the list: the CTEs in
     # between, if any, come from masked Jinja.
@@ -396,8 +454,14 @@ def parse_source_model(data: bytes, *, fold_unquoted: FoldRule = "lower") -> Par
             raise SourceParseError(ReasonCode.UNSUPPORTED_IMPORT_SHAPE, f"unexpected token in CTE list: {name.text!r}")
         ident = make_identifier(name.text, name.kind == "string", fold_unquoted)
         if ident.identity.value in seen_identities:
+            first = seen_identities[ident.identity.value]
+            if _in_alternative_branches(masked, decoded.char_to_byte[first.start], decoded.char_to_byte[name.start]):
+                raise SourceParseError(
+                    ReasonCode.JINJA_BRANCH_CTE,
+                    f"CTE {name.text} is defined in alternative branches of a Jinja if block",
+                )
             raise SourceParseError(ReasonCode.UNSUPPORTED_IMPORT_SHAPE, "duplicate CTE name")
-        seen_identities.add(ident.identity.value)
+        seen_identities[ident.identity.value] = name
         if not (_is_word(sig, pos + 1, "AS") and _is_punct(sig, pos + 2, "(")):
             raise SourceParseError(
                 ReasonCode.UNSUPPORTED_IMPORT_SHAPE,
@@ -437,7 +501,46 @@ def parse_source_model(data: bytes, *, fold_unquoted: FoldRule = "lower") -> Par
         downstream_refs=downstream,
         nested_names=nested,
         fold_unquoted=fold_unquoted,
+        dialect=dialect,
     )
+
+
+_BRANCH_TAG = re.compile(rb"\{%[-+]?\s*(if|for|elif|else|endif|endfor)\b")
+
+
+def _branch_path(masked: MaskedSource, byte_offset: int) -> dict[int, int] | None:
+    """The Jinja ``if``/``for`` blocks open at ``byte_offset``, as {block number: branch number}.
+
+    Branch 0 is the block's body; each ``elif``/``else`` starts the next branch. None when the tags do not
+    nest, since then no branch can be told apart.
+    """
+    stack: list[tuple[int, int]] = []  # (block number, branch number), innermost last
+    blocks = 0
+    for jinja in masked.jinja_spans:
+        if jinja.span.start_byte >= byte_offset:
+            break
+        tag = _BRANCH_TAG.match(jinja.text) if jinja.kind == "statement" else None
+        keyword = tag.group(1) if tag else b""
+        if keyword in (b"if", b"for"):
+            stack.append((blocks, 0))
+            blocks += 1
+        elif keyword in (b"elif", b"else"):
+            if not stack:
+                return None
+            stack[-1] = (stack[-1][0], stack[-1][1] + 1)
+        elif keyword in (b"endif", b"endfor"):
+            if not stack:
+                return None
+            stack.pop()
+    return dict(stack)
+
+
+def _in_alternative_branches(masked: MaskedSource, first_byte: int, second_byte: int) -> bool:
+    """Whether two offsets sit in different branches of one Jinja block, so at most one is ever compiled."""
+    first, second = _branch_path(masked, first_byte), _branch_path(masked, second_byte)
+    if first is None or second is None:
+        return False
+    return any(block in second and second[block] != branch for block, branch in first.items())
 
 
 # Clauses that can follow a WHERE predicate in some supported dialect. A predicate has no end
@@ -755,6 +858,36 @@ def source_sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def cte_relation(model: ParsedSourceModel, cte: SourceCTE) -> RefCall | None:
+    """The relation a CTE reads: its import's ref, or else the one literal call in its body (None if not one)."""
+    if cte.ref_call is not None:
+        return cte.ref_call
+    contained = [
+        call
+        for call in model.masked.ref_calls.values()
+        if cte.body_span.start_byte <= call.span.start_byte and call.span.end_byte <= cte.body_span.end_byte
+    ]
+    return contained[0] if len(contained) == 1 else None
+
+
+def _call_key(call: RefCall) -> tuple[object, ...]:
+    return (call.kind, call.package, call.name, call.source_name, call.version)
+
+
+def shared_relation_groups(model: ParsedSourceModel) -> tuple[tuple[SourceCTE, ...], ...]:
+    """CTEs grouped by the literal relation they read, for every relation two or more CTEs read.
+
+    An unsupported CTE counts only when exactly one literal call could be its input. Groups and their
+    members are in source order. Dynamic Jinja is not treated as evidence.
+    """
+    grouped: dict[tuple[object, ...], list[SourceCTE]] = {}
+    for cte in model.ctes:
+        call = cte_relation(model, cte)
+        if call is not None:
+            grouped.setdefault(_call_key(call), []).append(cte)
+    return tuple(tuple(group) for group in grouped.values() if len(group) >= 2)
+
+
 def has_unsupported_duplicate_candidates(model: ParsedSourceModel) -> bool:
     """Return whether a duplicate literal-ref group contains an unsupported CTE.
 
@@ -763,19 +896,130 @@ def has_unsupported_duplicate_candidates(model: ParsedSourceModel) -> bool:
     NO_DUPLICATE_IMPORT, which is a fail-open diagnostic even though no rewrite
     occurs. Dynamic Jinja is not treated as evidence.
     """
-    grouped: dict[tuple[object, ...], list[bool]] = {}
-    literal_calls = tuple(model.masked.ref_calls.values())
-    for cte in model.ctes:
-        contained = [
-            candidate
-            for candidate in literal_calls
-            if cte.body_span.start_byte <= candidate.span.start_byte
-            and candidate.span.end_byte <= cte.body_span.end_byte
-        ]
-        # An unsupported CTE counts only when exactly one literal call could be its input.
-        call = cte.ref_call or (contained[0] if len(contained) == 1 else None)
-        if call is None:
-            continue
-        key = (call.kind, call.package, call.name, call.source_name, call.version)
-        grouped.setdefault(key, []).append(cte.ref_call is not None)
-    return any(len(support_flags) >= 2 and not all(support_flags) for support_flags in grouped.values())
+    return any(not all(cte.ref_call is not None for cte in group) for group in shared_relation_groups(model))
+
+
+# Words that make a CTE body a transformation of its input rather than an import of it: joins,
+# aggregation, windows, de-duplication, set operations and row limits.
+_TRANSFORM_WORDS = frozenset(
+    {
+        "JOIN",
+        "GROUP",
+        "HAVING",
+        "QUALIFY",
+        "WINDOW",
+        "OVER",
+        "DISTINCT",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "MINUS",
+        "LIMIT",
+        "TOP",
+        "FETCH",
+        "PIVOT",
+        "UNPIVOT",
+        "LATERAL",
+        "MATCH_RECOGNIZE",
+    }
+)
+# Aggregate functions, recognized as a name followed by "(": an aggregate without GROUP BY still
+# collapses the input to one row.
+_AGGREGATE_FUNCTIONS = frozenset(
+    {
+        "ANY_VALUE",
+        "APPROX_COUNT_DISTINCT",
+        "ARRAY_AGG",
+        "ARRAY_UNION_AGG",
+        "AVG",
+        "BIT_AND",
+        "BIT_OR",
+        "BITAND_AGG",
+        "BITOR_AGG",
+        "BOOL_AND",
+        "BOOL_OR",
+        "BOOLAND_AGG",
+        "BOOLOR_AGG",
+        "COUNT",
+        "COUNT_IF",
+        "COUNTIF",
+        "EVERY",
+        "HLL",
+        "LISTAGG",
+        "LOGICAL_AND",
+        "LOGICAL_OR",
+        "MAX",
+        "MAX_BY",
+        "MEDIAN",
+        "MIN",
+        "MIN_BY",
+        "MODE",
+        "OBJECT_AGG",
+        "PERCENTILE_CONT",
+        "PERCENTILE_DISC",
+        "STDDEV",
+        "STDDEV_POP",
+        "STDDEV_SAMP",
+        "STRING_AGG",
+        "SUM",
+        "VAR_POP",
+        "VAR_SAMP",
+        "VARIANCE",
+    }
+)
+
+
+def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
+    """Whether a CTE transforms what it reads (joins, aggregates, windows, distinct, set operations, limits,
+    or more than one relation in FROM), so it is not an import even of the relation it reads.
+
+    A supported import never is. Anything else counts as an import written in a shape dbt-refmerge
+    cannot merge, such as expressions, ``select *`` or an alias, which keeps a refusal fail closed.
+    """
+    if cte.ref_call is not None:
+        return False
+    body = [
+        t
+        for t in _significant(model.tokens)
+        if cte.body_span.start_byte <= model.decoded.char_to_byte[t.start] < cte.body_span.end_byte
+    ]
+    words = [t.text.upper() if t.kind == "word" else "" for t in body]
+    return (
+        # `* EXCEPT (col)` (BigQuery) drops a column; it is not a set operation.
+        any(
+            word in _TRANSFORM_WORDS and not (word == "EXCEPT" and _is_punct(body, idx - 1, "*"))
+            for idx, word in enumerate(words)
+        )
+        or any(
+            words[idx] in _AGGREGATE_FUNCTIONS and _is_punct(body, idx + 1, "(") and not _is_punct(body, idx - 1, ".")
+            for idx in range(len(body))
+        )
+        or bool(_comma_relation_indexes(body))
+    )
+
+
+_QUERY_STARTS = frozenset({"WITH", "SELECT", "FROM", "VALUES"})
+
+
+def is_query_model(data: bytes, dialect: str | None = None) -> bool:
+    """Whether a model's SQL, with Jinja masked, starts like a query (``with``, ``select``, ``from``,
+    ``values`` or ``(``). DDL-bodied materializations such as Snowflake semantic views do not. A model
+    whose source cannot be masked counts as a query, so its own refusal is reported."""
+    try:
+        masked = mask_jinja(decode_source(data), reject_sentinel_names=False)
+    except SourceParseError:
+        return True
+    first = next(iter(_significant(tokenize_masked(masked.masked_text, dialect))), None)
+    if first is None:
+        return True
+    return first.text == "(" if first.kind == "punct" else first.text.upper() in _QUERY_STARTS
+
+
+def describe_call(call: RefCall) -> str:
+    """A literal call as it reads in source, e.g. ``ref('orders')`` or ``source('raw', 'orders')``."""
+    if call.kind == "source":
+        return f"source({call.source_name!r}, {call.name!r})"
+    args = [repr(part) for part in (call.package, call.name) if part is not None]
+    if call.version is not None:
+        args.append(f"v={call.version!r}")
+    return f"ref({', '.join(args)})"

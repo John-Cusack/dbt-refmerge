@@ -31,4 +31,4 @@ def test_python_dash_m_in_a_subprocess_scans_a_project():
         check=True,
     )
 
-    assert json.loads(result.stdout)["summary"] == {"findings": 1}
+    assert json.loads(result.stdout)["summary"] == {"findings": 1, "info": 0}

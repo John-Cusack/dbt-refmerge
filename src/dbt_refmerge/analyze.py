@@ -21,6 +21,13 @@ class FindingStatus(str, Enum):
     NEEDS_COMPILED_ANALYSIS = "needs_compiled_analysis"
 
 
+class FindingSeverity(str, Enum):
+    """How a scan lead counts for ``--fail-on finding``: a ``finding`` fails it, ``info`` never does."""
+
+    FINDING = "finding"
+    INFO = "info"
+
+
 @dataclass(frozen=True)
 class Finding:
     model_unique_id: str
@@ -30,6 +37,9 @@ class Finding:
     status: FindingStatus
     reason_codes: tuple[ReasonCode, ...]
     line: int = 1  # 1-based line of the first duplicated import
+    severity: FindingSeverity = FindingSeverity.FINDING
+    relation: str = ""  # the literal ref()/source() call involved, as it reads in source
+    detail: str = ""  # why the model could not be analyzed, when it could not
 
 
 @dataclass(frozen=True)

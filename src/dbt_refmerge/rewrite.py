@@ -304,7 +304,7 @@ def build_plan(
     from dbt_refmerge.source import parse_source_model as _parse
 
     try:
-        reparsed = _parse(candidate, fold_unquoted=model.fold_unquoted)
+        reparsed = _parse(candidate, fold_unquoted=model.fold_unquoted, dialect=model.dialect)
         names = [c.identifier.identity.value for c in reparsed.ctes if c.ref_call is not None]
         for qg in groups:
             remaining = [n for n in names if n in {m.source_cte.identifier.identity.value for m in qg.group.imports}]

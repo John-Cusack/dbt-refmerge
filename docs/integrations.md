@@ -13,7 +13,7 @@ adapter = "snowflake"
 
 ## pre-commit
 
-The repository ships a [pre-commit](https://pre-commit.com) hook, `dbt-refmerge-scan`. It runs `dbt-refmerge scan --fail-on finding` whenever a `.sql` file changes, and fails when any model has duplicate imports or imports that can select fewer columns.
+The repository ships a [pre-commit](https://pre-commit.com) hook, `dbt-refmerge-scan`. It runs `dbt-refmerge scan --fail-on finding` whenever a `.sql` file changes, and fails when any model has duplicate imports or imports that can select fewer columns. Informational leads are printed but never fail the hook.
 
 ```yaml
 # .pre-commit-config.yaml
@@ -62,7 +62,7 @@ jobs:
 
 | Output | Meaning |
 |---|---|
-| `findings` | The number of leads (annotations). |
+| `findings` | The number of leads that `fail-on: finding` counts (warning annotations). Informational leads are notices and aren't counted. |
 
 The action installs dbt-refmerge into its own virtual environment and runs `scan --format github`.
 

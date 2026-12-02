@@ -1,0 +1,563 @@
+"""Scan leads on large, Jinja-heavy, leading-comma projects: which models are leads, at what severity, and
+that every lead says where and which relation. All models here are synthetic."""
+
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from dbt_refmerge.analyze import FindingSeverity
+from dbt_refmerge.cli import app
+from dbt_refmerge.config import AppConfig
+from dbt_refmerge.domain import ReasonCode
+from dbt_refmerge.errors import SourceParseError
+from dbt_refmerge.orchestrator import RefmergeService, ScanRequest, detect_source_duplicates
+from dbt_refmerge.source import describe_call, is_query_model, is_transform_cte, parse_source_model
+
+
+def _scan(root: Path, adapter: str = "snowflake"):
+    return RefmergeService().scan(ScanRequest(config=AppConfig(project_dir=root, adapter=adapter))).findings
+
+
+def _summary(findings):
+    return [
+        (f.source_path.name, f.reason_codes, f.severity, f.cte_names, f.line, f.relation, f.detail) for f in findings
+    ]
+
+
+def _cli(*args: str):
+    return CliRunner().invoke(app, list(args))
+
+
+# ---------------------------------------------------------------- non-select models (semantic views)
+
+SEMANTIC_VIEW_SMALL = """{{ config(materialized = 'semantic_view') }}
+
+TABLES(
+   a AS {{ ref('calendar') }} PRIMARY KEY (date_at),
+   b AS {{ ref('calendar') }} PRIMARY KEY (date_at)
+)
+DIMENSIONS (a.d AS d COMMENT = 'x')
+"""
+
+# The longer shape: role-playing aliases of one ref, a `WITH SYNONYMS` clause (the "first WITH" the CTE
+# parser used to latch onto), many COMMENT strings, and METRICS with COUNT_IF.
+SEMANTIC_VIEW_LONG = """{{ config(materialized = 'semantic_view') }}
+
+TABLES(
+   cal_opened AS {{ ref('calendar') }} PRIMARY KEY (date_at) COMMENT = 'calendar, as the open date',
+   cal_closed AS {{ ref('calendar') }} PRIMARY KEY (date_at) COMMENT = 'calendar (as the close date)',
+   tickets AS {{ ref('fct_tickets') }} PRIMARY KEY (ticket_id)
+     WITH SYNONYMS = ('issues', 'cases') COMMENT = 'one row per ticket'
+)
+RELATIONSHIPS (
+   tickets_opened AS tickets (opened_on) REFERENCES cal_opened,
+   tickets_closed AS tickets (closed_on) REFERENCES cal_closed
+)
+DIMENSIONS (
+   cal_opened.opened_date AS date_at COMMENT = 'the day it was opened',
+   cal_closed.closed_date AS date_at COMMENT = 'the day; it was closed',
+   tickets.priority AS priority COMMENT = 'P1 (urgent) to P4'
+)
+METRICS (
+   tickets.open_count AS COUNT_IF(status = 'open') COMMENT = 'open tickets (all time)',
+   tickets.select_count AS COUNT_IF(channel = 'select') COMMENT = 'tickets from the select channel',
+   tickets.ticket_count AS COUNT(ticket_id) COMMENT = 'all tickets'
+)
+COMMENT = 'ticket analytics'
+"""
+
+
+@pytest.mark.parametrize("body", [SEMANTIC_VIEW_SMALL, SEMANTIC_VIEW_LONG], ids=["small", "long"])
+def test_scan_skips_semantic_views_with_role_playing_aliases_of_one_ref(make_project, body):
+    root = make_project({"models/ticket_semantics.sql": body})
+
+    assert _scan(root) == ()
+
+
+def test_the_long_semantic_view_is_what_broke_the_cte_parser():
+    # Pins why the skip is needed: the parser reads `WITH SYNONYMS` as a CTE list.
+    with pytest.raises(SourceParseError, match="expected `name AS \\(`"):
+        parse_source_model(SEMANTIC_VIEW_LONG.encode(), fold_unquoted="upper", dialect="snowflake")
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("with a as (select 1) select * from a", True),
+        ("{{ config(materialized='table') }}\n-- note\nselect 1", True),
+        ("/* header */ (select 1) union all (select 2)", True),
+        ("from {{ ref('x') }} select k", True),
+        ("values (1), (2)", True),
+        ("{{ dbt_utils.union_relations(relations=[ref('a'), ref('b')]) }}", True),
+        ("", True),
+        ("{{ unterminated", True),
+        (SEMANTIC_VIEW_SMALL, False),
+        ("create or replace view v as select 1", False),
+        ("'a string first'", False),
+    ],
+)
+def test_is_query_model(sql, expected):
+    assert is_query_model(sql.encode(), "snowflake") is expected
+
+
+def test_scan_skips_a_non_query_model_even_when_its_columns_could_be_pruned(make_project):
+    body = "{{ config(materialized='semantic_view') }}\nTABLES(t AS {{ ref('x') }})\n"
+    root = make_project({"models/sv.sql": body, "models/ok.sql": "select 1\n"})
+
+    assert _scan(root) == ()
+
+
+# ---------------------------------------------------------------- Jinja branch scoping (R1)
+
+BRANCHED = """with src as (select * from {{ ref('events') }})
+{% if is_incremental() %}
+, base as (select event_id from src where event_id > 1)
+{% else %}
+, base as (select event_id from src)
+{% endif %}
+select event_id from base
+"""
+
+
+def test_a_cte_defined_in_both_branches_of_a_jinja_if_is_not_a_duplicate_cte_name():
+    with pytest.raises(SourceParseError) as exc_info:
+        parse_source_model(BRANCHED.encode())
+
+    assert exc_info.value.reason_code is ReasonCode.JINJA_BRANCH_CTE
+    assert exc_info.value.message == "CTE base is defined in alternative branches of a Jinja if block"
+
+
+@pytest.mark.parametrize(
+    "branches",
+    [
+        "{% if a %}\n, base as (select 1)\n{% elif b %}\n, base as (select 2)\n{% endif %}",
+        "{%- if a -%}\n, base as (select 1)\n{%- else -%}\n, base as (select 2)\n{%- endif -%}",
+        "{% if a %}{% if b %}\n, base as (select 1)\n{% endif %}{% else %}\n, base as (select 2)\n{% endif %}",
+        "{% for x in xs %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endfor %}",
+    ],
+    ids=["elif", "whitespace-control", "nested", "for-else"],
+)
+def test_jinja_alternatives_are_recognized_in_every_block_form(branches):
+    with pytest.raises(SourceParseError) as exc_info:
+        parse_source_model(f"with src as (select 1)\n{branches}\nselect 1 from base".encode())
+
+    assert exc_info.value.reason_code is ReasonCode.JINJA_BRANCH_CTE
+
+
+@pytest.mark.parametrize(
+    "definitions",
+    [
+        ", base as (select 1)\n, base as (select 2)",
+        "{% if a %}\n, base as (select 1)\n, base as (select 2)\n{% endif %}",
+        "{% if a %}\n, base as (select 1)\n{% endif %}\n{% if b %}\n, base as (select 2)\n{% endif %}",
+        "{% if a %}\n, base as (select 1)\n{% else %}{% endif %}\n, base as (select 2)",
+        "{% endif %}{% if a %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endif %}",
+        "{% else %}{% if a %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endif %}",
+    ],
+    ids=["copy-paste", "same-branch", "separate-blocks", "after-the-block", "stray-endif", "stray-else"],
+)
+def test_other_repeated_cte_names_stay_duplicate_cte_names(definitions):
+    with pytest.raises(SourceParseError) as exc_info:
+        parse_source_model(f"with src as (select 1)\n{definitions}\nselect 1 from base".encode())
+
+    assert (exc_info.value.reason_code, exc_info.value.message) == (
+        ReasonCode.UNSUPPORTED_IMPORT_SHAPE,
+        "duplicate CTE name",
+    )
+
+
+def test_scan_reports_a_jinja_branch_model_only_when_it_names_a_relation_twice(make_project):
+    second_read = BRANCHED.replace(
+        "{% endif %}\n", "{% endif %}\n, lookup as (select event_id from {{ ref('events') }})\n"
+    )
+    root = make_project({"models/single.sql": BRANCHED, "models/twice.sql": second_read})
+
+    assert _summary(_scan(root)) == [
+        (
+            "twice.sql",
+            (ReasonCode.JINJA_BRANCH_CTE,),
+            FindingSeverity.INFO,
+            (),
+            1,
+            "ref('events')",
+            "CTE base is defined in alternative branches of a Jinja if block",
+        )
+    ]
+
+
+# ---------------------------------------------------------------- fallback precision
+
+SELF_JOIN_BEHIND_A_PARSE_FAILURE = """with recursive tree as (select node_id, parent_id from {{ ref('nodes') }})
+select child.node_id, parent.node_id as parent_node_id
+from {{ ref('nodes') }} as child
+join {{ ref('nodes') }} as parent on child.parent_id = parent.node_id
+"""
+
+
+def test_a_parse_failure_with_a_ref_repeated_across_a_plain_join_is_information_only(make_project):
+    root = make_project({"models/tree.sql": SELF_JOIN_BEHIND_A_PARSE_FAILURE})
+
+    assert _summary(_scan(root)) == [
+        (
+            "tree.sql",
+            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+            FindingSeverity.INFO,
+            (),
+            1,
+            "ref('nodes')",
+            "WITH RECURSIVE unsupported",
+        )
+    ]
+    # The pre-commit default must not fail on a model dbt-refmerge merely cannot read.
+    result = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--fail-on", "finding")
+    assert (result.exit_code, result.stdout) == (
+        0,
+        "models/tree.sql:1: info: ref('nodes') appears more than once, but dbt-refmerge cannot read this "
+        "model (UNSUPPORTED_IMPORT_SHAPE: WITH RECURSIVE unsupported)\n",
+    )
+
+
+def test_the_fallback_resolves_the_upstream_through_the_manifest(tmp_path):
+    from dbt_refmerge.artifacts import load_manifest
+
+    node = {
+        "resource_type": "model",
+        "package_name": "p",
+        "depends_on": {"nodes": ["model.p.nodes"]},
+    }
+    manifest = {
+        "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json", "dbt_version": "1.9.0"},
+        "nodes": {
+            "model.p.tree": {**node, "unique_id": "model.p.tree", "name": "tree", "original_file_path": "t.sql"},
+            "model.p.nodes": {**node, "unique_id": "model.p.nodes", "name": "nodes", "original_file_path": "n.sql"},
+        },
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    view = load_manifest(tmp_path / "manifest.json")
+
+    finding = detect_source_duplicates(
+        SELF_JOIN_BEHIND_A_PARSE_FAILURE.encode(), view, "model.p.tree", Path("t.sql"), "upper", "snowflake"
+    )
+
+    assert finding is not None
+    assert (finding.upstream_unique_id, finding.severity) == ("model.p.nodes", FindingSeverity.INFO)
+
+
+# ---------------------------------------------------------------- transform CTEs over an imported relation
+
+_IMPORT = "with orders as (select order_id, customer_id, amount from {{ ref('stg_orders') }})\n"
+_FINAL = "select * from orders\n"
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        "select customer_id, count(*) as n, sum(amount) as total from {{ ref('stg_orders') }} group by 1",
+        "select o.order_id, c.name from {{ ref('stg_orders') }} o join {{ ref_customers }} c using (customer_id)",
+        "select order_id from {{ ref('stg_orders') }} qualify row_number() over (partition by order_id order by amount) = 1",
+        "select order_id, sum(amount) over (partition by customer_id) as running from {{ ref('stg_orders') }}",
+        "select distinct customer_id from {{ ref('stg_orders') }}",
+        "select max(amount) as top_amount from {{ ref('stg_orders') }}",
+        "select order_id from {{ ref('stg_orders') }} where amount > 0 union all select 1",
+        "select order_id from {{ ref('stg_orders') }} limit 10",
+        "select o.order_id from {{ ref('stg_orders') }} o, {{ ref_other }} x",
+    ],
+    ids=[
+        "group-by",
+        "join",
+        "qualify",
+        "window",
+        "distinct",
+        "aggregate",
+        "union",
+        "limit",
+        "comma-join",
+    ],
+)
+def test_a_transform_cte_over_an_imported_relation_is_named_information(transform):
+    raw = f"{_IMPORT}, summary as (\n  {transform}\n)\n{_FINAL}".encode()
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "upper", "snowflake")
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.severity, finding.cte_names, finding.line, finding.relation) == (
+        (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
+        FindingSeverity.INFO,
+        ("orders", "summary"),
+        2,
+        "ref('stg_orders')",
+    )
+
+
+def test_two_transforms_over_one_relation_are_information_too():
+    raw = (
+        b"with by_day as (select order_day, count(*) as n from {{ ref('stg_orders') }} group by 1)\n"
+        b", by_customer as (select customer_id, sum(amount) as total from {{ ref('stg_orders') }} group by 1)\n"
+        b"select * from by_day cross join by_customer\n"
+    )
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"))
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.severity, finding.cte_names, finding.line) == (
+        (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
+        FindingSeverity.INFO,
+        ("by_day", "by_customer"),
+        1,
+    )
+
+
+@pytest.mark.parametrize(
+    "unsupported_import",
+    [
+        "select order_id, amount::number(18, 2) as amount from {{ ref('stg_orders') }}",
+        "select order_id, upper(status) as status from {{ ref('stg_orders') }}",
+        "select o.order_id from {{ ref('stg_orders') }} as o",
+        "select * from {{ ref('stg_orders') }}",
+    ],
+    ids=["cast", "function", "alias", "star"],
+)
+def test_two_imports_of_one_relation_in_an_unmergeable_shape_stay_a_failing_finding(unsupported_import):
+    raw = f"{_IMPORT}, orders_again as ({unsupported_import})\n{_FINAL}".encode()
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "upper", "snowflake")
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.severity, finding.cte_names, finding.line, finding.relation) == (
+        (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+        FindingSeverity.FINDING,
+        ("orders", "orders_again"),
+        1,
+        "ref('stg_orders')",
+    )
+
+
+def test_a_star_except_import_is_an_import_not_a_set_operation():
+    raw = (
+        b"with a as (select k from {{ ref('x') }})\n"
+        b", b as (select * except (secret) from {{ ref('x') }})\n"
+        b", c as (select k from {{ ref('x') }} except distinct select k from {{ ref('y') }})\n"
+        b"select 1\n"
+    )
+    model = parse_source_model(raw, dialect="bigquery")
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "lower", "bigquery")
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.cte_names) == ((ReasonCode.UNSUPPORTED_IMPORT_SHAPE,), ("a", "b"))
+    assert [is_transform_cte(model, cte) for cte in model.ctes] == [False, False, True]
+
+
+def test_a_transform_next_to_two_plain_imports_does_not_hide_the_duplicate():
+    raw = (
+        _IMPORT
+        + ", orders_again as (select order_id, amount from {{ ref('stg_orders') }})\n"
+        + ", summary as (select count(*) as n from {{ ref('stg_orders') }})\n"
+        + _FINAL
+    ).encode()
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"))
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.severity, finding.cte_names) == (
+        (ReasonCode.NEEDS_COMPILED_ANALYSIS,),
+        FindingSeverity.FINDING,
+        ("orders", "orders_again"),
+    )
+
+
+def test_an_unmergeable_duplicate_outranks_a_transform_on_another_relation():
+    raw = (
+        b"with a as (select k from {{ ref('x') }})\n"
+        b", a_sum as (select count(*) as n from {{ ref('x') }})\n"
+        b", b as (select k from {{ ref('y') }})\n"
+        b", b_again as (select k::int as k from {{ ref('y') }})\n"
+        b"select 1\n"
+    )
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"))
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.cte_names, finding.relation) == (
+        (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+        ("b", "b_again"),
+        "ref('y')",
+    )
+
+
+def test_a_select_star_import_with_a_transform_gets_both_leads(make_project):
+    # The column-pruning lead used to replace the shared-upstream lead, which is why the reported
+    # small repro showed only UNUSED_IMPORT_COLUMNS.
+    body = (
+        "with a as (select * from {{ ref('x') }})\n"
+        ", b as (\n   select k, count(*) as n\n   from {{ ref('x') }}\n   group by 1\n)\n"
+        "select a.k, b.n from a join b on a.k = b.k\n"
+    )
+    root = make_project({"models/m.sql": body})
+
+    assert _summary(_scan(root)) == [
+        ("m.sql", (ReasonCode.TRANSFORM_SHARES_UPSTREAM,), FindingSeverity.INFO, ("a", "b"), 2, "ref('x')", ""),
+        ("m.sql", (ReasonCode.UNUSED_IMPORT_COLUMNS,), FindingSeverity.FINDING, ("a",), 1, "ref('x')", ""),
+    ]
+
+
+def test_information_never_fails_scan_and_reads_as_info(make_project):
+    transform = "with a as (select k from {{ ref('x') }})\n, b as (select distinct k from {{ ref('x') }})\nselect 1\n"
+    root = make_project({"models/info.sql": transform})
+
+    text = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--fail-on", "finding")
+    github = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--format", "github")
+    payload = json.loads(_cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--json").stdout)
+
+    assert (text.exit_code, text.stdout) == (
+        0,
+        "models/info.sql:2: info: CTEs a, b all read ref('x'), but not all as plain imports; nothing to merge\n",
+    )
+    assert github.stdout.startswith("::notice file=")
+    assert "title=dbt-refmerge%3A shared upstream::" in github.stdout
+    assert payload["summary"] == {"findings": 1, "info": 1}
+    assert payload["findings"][0]["severity"] == "info"
+
+    (root / "models" / "dup.sql").write_text(
+        "with a as (select k from {{ ref('y') }})\n, b as (select k::int as k from {{ ref('y') }})\nselect 1\n"
+    )
+    failing = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--fail-on", "finding")
+    assert failing.exit_code == 2
+    assert failing.stdout.splitlines()[0] == (
+        "models/dup.sql:1: CTEs a, b import ref('y') in a shape dbt-refmerge cannot merge; merge them by hand"
+    )
+
+
+# ---------------------------------------------------------------- leading-comma, one-line CTE lists
+
+LEADING_COMMA = """{{ config(materialized='table') }}
+
+with orders as (select * from {{ ref('stg_orders') }})
+, customers as (select * from {{ ref('stg_customers') }})
+, order_lines as (select order_id, line_amount from {{ ref('stg_order_lines') }})
+, order_totals as (select order_id, sum(line_amount) as total from order_lines group by 1)
+, orders_dated as (select order_id, ordered_at from {{ ref('stg_orders') }})
+, final as (
+    select
+        orders.order_id
+      , customers.customer_name
+      , orders_dated.ordered_at
+      , order_totals.total
+    from orders
+    join customers on orders.customer_id = customers.customer_id
+    join orders_dated on orders.order_id = orders_dated.order_id
+    join order_totals on orders.order_id = order_totals.order_id
+)
+select order_id, customer_name, ordered_at, total from final
+"""
+
+LEADING_COMMA_PLAIN = """with orders as (select order_id, customer_id from {{ ref('stg_orders') }})
+, customers as (select customer_id, customer_name from {{ ref('stg_customers') }})
+, orders_dated as (select order_id, ordered_at from {{ ref('stg_orders') }})
+select orders.order_id, customers.customer_name, orders_dated.ordered_at
+from orders
+join customers on orders.customer_id = customers.customer_id
+join orders_dated on orders.order_id = orders_dated.order_id
+"""
+
+
+def test_leading_comma_one_line_cte_lists_split_into_every_cte():
+    model = parse_source_model(LEADING_COMMA.encode(), fold_unquoted="upper", dialect="snowflake")
+
+    assert [(cte.identifier.source_text, cte.ref_call is not None) for cte in model.ctes] == [
+        ("orders", False),
+        ("customers", False),
+        ("order_lines", True),
+        ("order_totals", False),
+        ("orders_dated", True),
+        ("final", False),
+    ]
+
+
+def test_scan_leads_for_a_leading_comma_project(make_project):
+    root = make_project({"models/fct_orders.sql": LEADING_COMMA, "models/dim_orders.sql": LEADING_COMMA_PLAIN})
+
+    assert _summary(_scan(root)) == [
+        (
+            "dim_orders.sql",
+            (ReasonCode.NEEDS_COMPILED_ANALYSIS,),
+            FindingSeverity.FINDING,
+            ("orders", "orders_dated"),
+            1,
+            "ref('stg_orders')",
+            "",
+        ),
+        (
+            "fct_orders.sql",
+            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+            FindingSeverity.FINDING,
+            ("orders", "orders_dated"),
+            3,
+            "ref('stg_orders')",
+            "",
+        ),
+        (
+            "fct_orders.sql",
+            (ReasonCode.UNUSED_IMPORT_COLUMNS,),
+            FindingSeverity.FINDING,
+            ("orders", "customers"),
+            3,
+            "ref('stg_orders')",
+            "",
+        ),
+    ]
+
+
+# ---------------------------------------------------------------- every lead is actionable
+
+
+def test_every_lead_names_a_line_and_the_relation_involved(make_project):
+    root = make_project(
+        {
+            "models/branch.sql": BRANCHED.replace(
+                "{% endif %}\n", "{% endif %}\n, again as (select 1 from {{ ref('events') }})\n"
+            ),
+            "models/fallback.sql": SELF_JOIN_BEHIND_A_PARSE_FAILURE,
+            "models/fct_orders.sql": LEADING_COMMA,
+            "models/dim_orders.sql": LEADING_COMMA_PLAIN,
+            "models/source_dup.sql": (
+                "with a as (select k from {{ source('raw', 'events') }})\n"
+                ", b as (select k, count(*) as n from {{ source('raw', 'events') }} group by 1)\n"
+                "select 1\n"
+            ),
+            "models/semantic.sql": SEMANTIC_VIEW_LONG,
+        }
+    )
+
+    findings = _scan(root)
+
+    assert {f.reason_codes[0] for f in findings} == {
+        ReasonCode.JINJA_BRANCH_CTE,
+        ReasonCode.UNSUPPORTED_IMPORT_SHAPE,
+        ReasonCode.NEEDS_COMPILED_ANALYSIS,
+        ReasonCode.UNUSED_IMPORT_COLUMNS,
+        ReasonCode.TRANSFORM_SHARES_UPSTREAM,
+    }
+    for finding in findings:
+        assert finding.line >= 1 and finding.relation, finding
+        # CTE names, or else the parser's reason for having none.
+        assert finding.cte_names or finding.detail, finding
+
+
+@pytest.mark.parametrize(
+    ("call", "expected"),
+    [
+        ("ref('m')", "ref('m')"),
+        ("ref('pkg', 'm')", "ref('pkg', 'm')"),
+        ("ref('m', v=2)", "ref('m', v=2)"),
+        ("ref('m', version='3')", "ref('m', v='3')"),
+        ("source('raw', 'events')", "source('raw', 'events')"),
+    ],
+)
+def test_describe_call_reads_like_the_source(call, expected):
+    model = parse_source_model(f"with a as (select k from {{{{ {call} }}}}) select 1".encode())
+    (cte,) = model.ctes
+    assert cte.ref_call is not None
+    assert describe_call(cte.ref_call) == expected

@@ -35,6 +35,7 @@ from dbt_refmerge.reporting import (
     render_github_scan,
     render_human_check,
     render_human_scan,
+    scan_fails,
     scan_report_json,
 )
 
@@ -111,7 +112,9 @@ def scan(
         None, "--format", help="text, json, or github (GitHub Actions annotations)."
     ),
     json_: bool | None = typer.Option(None, "--json", show_default=False, help="Same as --format json."),
-    fail_on: FailOn | None = typer.Option(None, "--fail-on", help="finding: exit 2 when there are leads."),
+    fail_on: FailOn | None = typer.Option(
+        None, "--fail-on", help="finding: exit 2 when there are leads (informational leads never count)."
+    ),
     debug: bool | None = typer.Option(None, "--debug", show_default=False),
 ) -> None:
     """List duplicate imports and column pruning opportunities from source files."""
@@ -136,8 +139,7 @@ def scan(
         sys.stdout.write(render_github_scan(report, base_dir=workspace))
     else:
         sys.stdout.write(render_human_scan(report, project_dir=config.project_dir))
-    failed = config.fail_on is FailOn.FINDING and report.findings
-    raise typer.Exit(code=int(ExitCode.POLICY_FINDING) if failed else 0)
+    raise typer.Exit(code=int(ExitCode.POLICY_FINDING) if scan_fails(report, config.fail_on) else 0)
 
 
 @app.command()

@@ -1,3 +1,22 @@
+# Unreleased
+- `scan` skips models whose SQL doesn't start like a query, such as Snowflake semantic views, whose
+  `TABLES(...)` DDL used to be read as a CTE list.
+- `scan` lexes strings and comments with the dialect's own rules: Snowflake backslash escapes, `$$` strings and
+  `//` comments, PostgreSQL `$tag$` strings, BigQuery `#` comments. Parens inside them no longer cause
+  `unbalanced CTE parens` or hide a CTE. `check` and `fix` use the same rules.
+- Scan leads have a `severity`. `info` leads never fail `--fail-on finding`; they print as
+  `path:line: info: ...` and annotate as `::notice`. JSON findings add `severity`, `relation` (the `ref()` or
+  `source()` call involved) and `detail` (the parser's message), and `summary.info` counts informational leads.
+- A transformation CTE (join, aggregate, window, `distinct`, set operation or limit) that reads a relation
+  another CTE imports is no longer an `UNSUPPORTED_IMPORT_SHAPE` finding. It is the new informational
+  `TRANSFORM_SHARES_UPSTREAM` lead, naming every CTE that reads the relation.
+- `UNSUPPORTED_IMPORT_SHAPE` scan findings name the imports involved instead of an empty `cte_names`. A model the
+  parser can't read is now an informational lead with the parser's reason.
+- A CTE defined in both branches of a Jinja `{% if %}`/`{% else %}` is reported as `JINJA_BRANCH_CTE`
+  instead of a duplicate CTE name.
+- A model's duplicate-import lead is no longer replaced by its column-pruning lead; both are reported.
+- The README documents the Python 3.11 requirement and a `uv` install for older system Pythons.
+
 # 0.3.0 (2026-09-17)
 - `scan`, `check` and `fix` narrow direct `ref()`/`source()` import wildcards and remove unused plain
   import columns when the final query names its outputs. Requirements include joins, filters,
