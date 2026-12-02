@@ -1019,8 +1019,8 @@ def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
             continue
         if re.match(rb"\{%[-+]?\s*if\b", jinja.text):
             open_ifs.append(jinja.span.end_byte)
-        elif re.match(rb"\{%[-+]?\s*endif\b", jinja.text) and open_ifs:
-            conditional_ranges.append((open_ifs.pop(), jinja.span.start_byte))
+        elif re.match(rb"\{%[-+]?\s*endif\b", jinja.text):  # a stray endif makes nothing conditional
+            conditional_ranges.append((open_ifs.pop() if open_ifs else jinja.span.start_byte, jinja.span.start_byte))
 
     def inside_conditional(idx: int) -> bool:
         token_byte = model.decoded.char_to_byte[body[idx].start]

@@ -225,6 +225,7 @@ def test_jinja_alternatives_are_recognized_in_every_block_form(branches):
         "{% if a %}\n, base as (select 1)\n{% else %}{% endif %}\n, base as (select 2)",
         "{% endif %}{% if a %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endif %}",
         "{% else %}{% if a %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endif %}",
+        "{% elif b %}{% if a %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endif %}",
         "{% for x in xs %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endfor %}",
         "{% if a %}{% for x in xs %}\n, base as (select 1)\n{% else %}\n, base as (select 2)\n{% endfor %}{% endif %}",
     ],
@@ -235,6 +236,7 @@ def test_jinja_alternatives_are_recognized_in_every_block_form(branches):
         "after-the-block",
         "unbalanced-endif",
         "unbalanced-else",
+        "unbalanced-elif",
         "for-else",
         "for-else-inside-if",
     ],
@@ -491,13 +493,21 @@ def test_incremental_scalar_aggregate_does_not_hide_duplicate_import():
     )
 
 
-def test_conditional_limit_does_not_hide_duplicate_import():
+@pytest.mark.parametrize(
+    "conditional",
+    [
+        "{% if target.name == 'dev' %} limit 100 {% endif %}",
+        "{% if target.name == 'dev' %} limit 100 {% else %} limit 100000 {% endif %}",
+    ],
+    ids=["if", "if-else"],
+)
+def test_conditional_limit_does_not_hide_duplicate_import(conditional):
+    # Words in either branch of a Jinja if only apply in some builds, so they never make a CTE a transform.
     raw = (
-        b"with a as (select k from {{ ref('x') }} "
-        b"{% if target.name == 'dev' %} limit 100 {% endif %}),\n"
-        b"b as (select k from {{ ref('x') }})\n"
-        b"select * from a join b using (k)\n"
-    )
+        f"with a as (select k from {{{{ ref('x') }}}} {conditional}),\n"
+        "b as (select k from {{ ref('x') }})\n"
+        "select * from a join b using (k)\n"
+    ).encode()
 
     finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "upper", "snowflake")
 

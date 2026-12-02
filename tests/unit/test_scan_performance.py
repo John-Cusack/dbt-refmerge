@@ -1,7 +1,10 @@
 """Smoke test: scan stays fast on a project the size of a large production one (synthetic models)."""
 
+import sys
 import time
 from collections.abc import Callable
+
+import pytest
 
 from dbt_refmerge.config import AppConfig
 from dbt_refmerge.orchestrator import RefmergeService, ScanRequest
@@ -54,7 +57,18 @@ def _best_elapsed(run: Callable[[], object]) -> float:
     return min(elapsed)
 
 
+def _tracing() -> bool:
+    """Whether a tracer such as coverage is active. It slows the measured package but not the reference loop
+    (the test file isn't measured), so the ratio means nothing there; the other CI lanes time it untraced."""
+    monitoring = getattr(sys, "monitoring", None)
+    return sys.gettrace() is not None or (
+        monitoring is not None and monitoring.get_tool(monitoring.COVERAGE_ID) is not None
+    )
+
+
 def test_scan_of_a_thousand_models_stays_fast(make_project):
+    if _tracing():
+        pytest.skip("timing is not comparable under a coverage tracer")
     root = make_project({f"models/area_{i % 20}/model_{i}.sql": _model(i) for i in range(MODELS)})
     config = AppConfig(project_dir=root, adapter="snowflake")
 
