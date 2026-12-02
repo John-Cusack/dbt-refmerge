@@ -437,6 +437,41 @@ def test_scalar_subquery_aggregate_does_not_hide_duplicate_import():
     )
 
 
+def test_aggregate_inside_select_list_wrapper_is_informational():
+    raw = (
+        b"with a as (select k from {{ ref('x') }}),\n"
+        b"b as (select k, coalesce(sum(amount), 0) as total from {{ ref('x') }})\n"
+        b"select * from a join b using (k)\n"
+    )
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "upper", "snowflake")
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.severity, finding.cte_names) == (
+        (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
+        FindingSeverity.INFO,
+        ("a", "b"),
+    )
+
+
+def test_window_inside_select_list_wrapper_is_informational():
+    raw = (
+        b"with a as (select k from {{ ref('x') }}),\n"
+        b"b as (select k, nullif(row_number() over (partition by k order by ts), 0) as rn "
+        b"from {{ ref('x') }})\n"
+        b"select * from a join b using (k)\n"
+    )
+
+    finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "upper", "snowflake")
+
+    assert finding is not None
+    assert (finding.reason_codes, finding.severity, finding.cte_names) == (
+        (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
+        FindingSeverity.INFO,
+        ("a", "b"),
+    )
+
+
 def test_incremental_scalar_aggregate_does_not_hide_duplicate_import():
     raw = (
         b"with a as (select id::int as id, ts from {{ ref('events') }} "
