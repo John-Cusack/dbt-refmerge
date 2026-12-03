@@ -48,13 +48,13 @@ These refusals happen before anything touches the warehouse. None of them is a m
 
 ### UNSUPPORTED_IMPORT_SHAPE
 **Status:** `unverifiable`; also seen in `scan` findings. An import CTE isn't a plain `select col, col as alias from {{ ref(...) }} [where ...]`. Common causes:
-- `distinct`, `group by`, joins or expressions in the import;
+- expressions or casts in an import of a relation another CTE also imports;
 - `select *` expanded downstream;
 - unsupported projection formatting, such as CR-only newlines;
 - `WITH RECURSIVE`, or CTE column lists;
 - a name reserved for internal sentinels (`__r0__`).
 
-In `scan`, a finding with this code names two or more CTEs that import one relation, at least one of them in such a shape. A CTE that transforms the relation (a join, aggregate, window, `distinct` and so on) is not counted as an import; see `TRANSFORM_SHARES_UPSTREAM`. When `scan` can't parse the model at all, the lead is information only, with the parser's message in `detail`.
+In `scan`, a finding with this code names two or more CTEs that import one relation, at least one of them in such a shape. A CTE that transforms the relation (a join, aggregate, window, `distinct` and so on) is not counted as an import, in `scan` or in `check`; see `TRANSFORM_SHARES_UPSTREAM`. A transformation beside two plain imports therefore doesn't stop `check` from merging those imports. When `scan` can't parse the model at all, the lead is information only, with the parser's message in `detail`.
 
 **What to do:** merge by hand, or reshape the imports into plain column lists and run `check` again.
 

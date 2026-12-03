@@ -906,17 +906,6 @@ def shared_relation_groups(model: ParsedSourceModel) -> tuple[tuple[SourceCTE, .
     return tuple(tuple(group) for group in grouped.values() if len(group) >= 2)
 
 
-def has_unsupported_duplicate_candidates(model: ParsedSourceModel) -> bool:
-    """Return whether a duplicate literal-ref group contains an unsupported CTE.
-
-    Unsupported projection syntax deliberately clears ``SourceCTE.ref_call``.
-    Without this second look, two obvious literal imports could be reported as
-    NO_DUPLICATE_IMPORT, which is a fail-open diagnostic even though no rewrite
-    occurs. Dynamic Jinja is not treated as evidence.
-    """
-    return any(not all(cte.ref_call is not None for cte in group) for group in shared_relation_groups(model))
-
-
 # Clauses that, at the top level of a CTE body after its FROM, make it a transformation of its input rather
 # than an import of it: joins, aggregation, windows, set operations and row limits. Words inside parentheses,
 # such as a subquery in a filter, don't count: `where updated_at > (select max(updated_at) from ...)` still
@@ -1052,6 +1041,48 @@ def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
         depths[idx] == 0 and not inside_conditional(idx) and (words[idx] in _TRANSFORM_CLAUSES or idx in comma_joins)
         for idx in range(from_idx, len(body))
     )
+
+
+@dataclass(frozen=True)
+class SharedRelations:
+    """The CTEs that read one literal relation, split the way scan reports them and check acts on them.
+
+    Within each group, transformations of the relation (``is_transform_cte``) are not imports of it.
+    ``unsupported`` holds the imports of a relation imported two or more times when one of them is written in
+    a shape dbt-refmerge cannot merge; ``duplicates`` the imports when all are supported; ``transforms`` the
+    groups with fewer than two imports, each with its transformations. Every list is in source order.
+    """
+
+    unsupported: tuple[tuple[SourceCTE, ...], ...]
+    duplicates: tuple[tuple[SourceCTE, ...], ...]
+    transforms: tuple[tuple[tuple[SourceCTE, ...], tuple[SourceCTE, ...]], ...]
+
+
+def classify_shared_relations(model: ParsedSourceModel) -> SharedRelations:
+    """Split every relation two or more CTEs read into duplicate imports, unsupported imports and transforms."""
+    unsupported: list[tuple[SourceCTE, ...]] = []
+    duplicates: list[tuple[SourceCTE, ...]] = []
+    transforms: list[tuple[tuple[SourceCTE, ...], tuple[SourceCTE, ...]]] = []
+    for group in shared_relation_groups(model):
+        imports = tuple(cte for cte in group if not is_transform_cte(model, cte))
+        if len(imports) < 2:
+            transforms.append((group, tuple(cte for cte in group if cte not in imports)))
+        elif all(cte.ref_call is not None for cte in imports):
+            duplicates.append(imports)
+        else:
+            unsupported.append(imports)
+    return SharedRelations(tuple(unsupported), tuple(duplicates), tuple(transforms))
+
+
+def has_unsupported_duplicate_candidates(model: ParsedSourceModel) -> bool:
+    """Whether a relation is imported two or more times and one of those imports can't be merged as written.
+
+    Unsupported projection syntax deliberately clears ``SourceCTE.ref_call``. Without this second look, two
+    obvious literal imports could be reported as NO_DUPLICATE_IMPORT, which is a fail-open diagnostic even
+    though no rewrite occurs. A transformation of the relation is not an import of it, so it neither counts
+    here nor blocks merging the imports beside it. Dynamic Jinja is not treated as evidence.
+    """
+    return bool(classify_shared_relations(model).unsupported)
 
 
 _QUERY_STARTS = frozenset({"WITH", "SELECT", "FROM", "VALUES"})

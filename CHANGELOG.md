@@ -27,6 +27,11 @@ New JSON fields (`scan --json`):
 - `summary.info`: how many leads have severity `info`. `summary.findings` still counts every lead.
 
 Other changes:
+- `check` tells imports from transformations the way `scan` does. A CTE that aggregates, joins or otherwise
+  transforms a relation no longer makes `check` refuse the model with `UNSUPPORTED_IMPORT_SHAPE`: plain
+  imports of that relation beside it are merged and verified, and with fewer than two imports there is
+  nothing to merge (`NO_DUPLICATE_IMPORT`). `scan` used to send such models to `check`, which then refused
+  them.
 - `scan` skips models whose SQL doesn't start like a query, such as Snowflake semantic views, whose
   `TABLES(...)` DDL used to be read as a CTE list. Models whose query starts after a Jinja macro call, a
   `{% set %}` block, a macro or call block, comments or an `{% if %}` are still read.

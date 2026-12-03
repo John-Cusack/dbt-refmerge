@@ -8,7 +8,7 @@ from dbt_refmerge.config import AppConfig, FailOn
 from dbt_refmerge.dbt_cli import DbtCli
 from dbt_refmerge.domain import ReasonCode, VerificationStatus, is_fixable
 from dbt_refmerge.errors import RefmergeError
-from dbt_refmerge.orchestrator import CheckRequest, FixRequest, RefmergeService
+from dbt_refmerge.orchestrator import CheckRequest, FixRequest, RefmergeService, ScanRequest
 from dbt_refmerge.reporting import ExitCode, evaluate_exit_code_for_check
 
 pytestmark = pytest.mark.fake_dbt
@@ -160,9 +160,8 @@ def _model(
             (ReasonCode.UNSUPPORTED_MODEL_TYPE,),
         ),
         (
-            _model()
-            .replace("        customer_id\n", "        customer_id\n", 1)
-            .replace("    select\n        id,\n        amount", "    select distinct\n        id,\n        amount"),
+            # A cast import can't be merged as written. (`select distinct` would be a transformation, not an import.)
+            _model().replace("        amount\n", "        amount::numeric as amount\n"),
             None,
             VerificationStatus.UNVERIFIABLE,
             (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
@@ -266,3 +265,54 @@ def test_fix_path_outside_the_project_is_model_not_found(make_project, fake_dbt,
 
     assert (report.applied, report.result, report.reason) == (False, None, "model not found")
     assert fake_dbt.calls() == []
+
+
+# ---------------------------------------------------------------- scan and check agree
+
+_IMPORT_A = "with a as (\n    select id, customer_id from {{ ref('stg_orders') }}\n),\n"
+_IMPORT_C = "c as (\n    select id, amount from {{ ref('stg_orders') }}\n),\n"
+_TRANSFORM = "agg as (\n    select id, count(*) as n from {{ ref('stg_orders') }} group by 1\n),\n"
+_FINAL = (
+    "final as (\n    select a.customer_id, c.amount, agg.n from a join c on a.id = c.id join agg on agg.id = a.id\n)\n"
+    "select * from final\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "scan_lead", "status", "codes"),
+    [
+        (
+            # Two imports and an aggregate of one relation: scan names the imports, and check merges them
+            # without touching the aggregate, which reads the relation itself.
+            _IMPORT_A + _TRANSFORM + _IMPORT_C + _FINAL,
+            (ReasonCode.NEEDS_COMPILED_ANALYSIS, ("a", "c")),
+            VerificationStatus.SNAPSHOT_EQUIVALENT,
+            (ReasonCode.OK,),
+        ),
+        (
+            # One import and an aggregate: nothing to merge, in either command.
+            _IMPORT_A + _TRANSFORM + _FINAL.replace("c.amount, ", "").replace(" join c on a.id = c.id", ""),
+            (ReasonCode.TRANSFORM_SHARES_UPSTREAM, ("a", "agg")),
+            VerificationStatus.NOT_RUN,
+            (ReasonCode.NO_DUPLICATE_IMPORT,),
+        ),
+        (
+            # Imports written in a shape dbt-refmerge can't merge stay refused, in both commands.
+            _IMPORT_A.replace("select id,", "select id::int as id,") + _TRANSFORM + _IMPORT_C + _FINAL,
+            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE, ("a", "c")),
+            VerificationStatus.UNVERIFIABLE,
+            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+        ),
+    ],
+    ids=["two-imports-and-a-transform", "one-import-and-a-transform", "unsupported-imports-and-a-transform"],
+)
+def test_check_agrees_with_the_scan_lead(make_project, fake_dbt, tmp_path, model, scan_lead, status, codes):
+    root = make_project({"models/stg_orders.sql": STG, "models/m.sql": model})
+    config = _config(root, fake_dbt, tmp_path)
+
+    (lead,) = [f for f in RefmergeService().scan(ScanRequest(config=config)).findings if f.source_path.name == "m.sql"]
+    report = RefmergeService().check(CheckRequest(config=config))
+
+    assert (lead.reason_codes[0], lead.cte_names) == scan_lead
+    receipt = _results(report)["model.p.m"].receipt
+    assert (receipt.status, receipt.reason_codes) == (status, codes)

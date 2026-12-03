@@ -53,14 +53,14 @@ from dbt_refmerge.semantics import (
     semantic_fingerprint,
 )
 from dbt_refmerge.source import (
+    classify_shared_relations,
     cte_relation,
     decode_source,
     describe_call,
+    has_unsupported_duplicate_candidates,
     is_query_model,
-    is_transform_cte,
     mask_jinja,
     parse_source_model,
-    shared_relation_groups,
     source_sha256,
 )
 from dbt_refmerge.verification.runner import VerificationRequest, VerifyRunner, cleanup_run, verify_postgres_batch
@@ -257,17 +257,7 @@ def detect_source_duplicates(
             return None
         first_call = duplicate_calls[0]
         return lead(first_call, (), exc.reason_code, first_call.span.start_byte, FindingSeverity.INFO, exc.message)
-    unsupported: list[tuple[SourceCTE, ...]] = []
-    duplicates: list[tuple[SourceCTE, ...]] = []
-    shared: list[tuple[tuple[SourceCTE, ...], tuple[SourceCTE, ...]]] = []
-    for group in shared_relation_groups(model):
-        imports = tuple(cte for cte in group if not is_transform_cte(model, cte))
-        if len(imports) < 2:
-            shared.append((group, tuple(cte for cte in group if cte not in imports)))
-        elif all(cte.ref_call is not None for cte in imports):
-            duplicates.append(imports)
-        else:
-            unsupported.append(imports)
+    groups = classify_shared_relations(model)
 
     def names(ctes: tuple[SourceCTE, ...]) -> tuple[str, ...]:
         return tuple(cte.identifier.source_text for cte in ctes)
@@ -277,18 +267,18 @@ def detect_source_duplicates(
         assert call is not None  # every grouped CTE reads one literal relation
         return call
 
-    if unsupported:
-        imports = unsupported[0]
+    if groups.unsupported:
+        imports = groups.unsupported[0]
         return lead(
             relation_of(imports), names(imports), ReasonCode.UNSUPPORTED_IMPORT_SHAPE, imports[0].cte_span.start_byte
         )
-    if duplicates:
-        imports = duplicates[0]
+    if groups.duplicates:
+        imports = groups.duplicates[0]
         return lead(
             relation_of(imports), names(imports), ReasonCode.NEEDS_COMPILED_ANALYSIS, imports[0].cte_span.start_byte
         )
-    if shared:
-        group, transforms = shared[0]
+    if groups.transforms:
+        group, transforms = groups.transforms[0]
         return lead(
             relation_of(group),
             names(group),
@@ -520,8 +510,6 @@ class RefmergeService:
         analysis_source = apply_edits(raw, tuple(pruning.edit for pruning in prunings))
         if prunings:
             parsed_src = _parse_src(analysis_source, fold_unquoted=spec.fold_unquoted, dialect=spec.sqlglot_dialect)
-        from dbt_refmerge.source import has_unsupported_duplicate_candidates
-
         if has_unsupported_duplicate_candidates(parsed_src):
             return refuse((ReasonCode.UNSUPPORTED_IMPORT_SHAPE,), src_path)
         try:
