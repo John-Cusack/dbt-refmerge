@@ -33,7 +33,11 @@ class ArtifactError(RefmergeError):
 
 
 class SourceParseError(RefmergeError):
-    pass
+    """The source frontend refused a model. ``cte_names`` names the CTEs involved, when the refusal is about some."""
+
+    def __init__(self, reason_code: ReasonCode, message: str, cte_names: tuple[str, ...] = ()) -> None:
+        super().__init__(reason_code, message)
+        self.cte_names = cte_names
 
 
 class SemanticError(RefmergeError):

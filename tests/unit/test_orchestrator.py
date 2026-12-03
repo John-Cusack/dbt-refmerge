@@ -89,6 +89,16 @@ def test_scan_resolves_the_upstream_through_the_manifest(make_project):
     assert [(f.model_unique_id, f.upstream_unique_id) for f in _scan(root)] == [("model.p.m", "model.p.stg")]
 
 
+def test_scan_resolves_the_upstream_of_a_column_pruning_lead_through_the_manifest(make_project):
+    manifest = _manifest_json({"model.p.m": _node("m", ["model.p.stg"]), "model.p.stg": _node("stg")})
+    prunable = "with a as (select id, customer_id, amount from {{ ref('stg') }})\nselect a.id from a\n"
+    root = make_project({"models/m.sql": prunable, "target/manifest.json": manifest})
+
+    assert [(f.reason_codes, f.upstream_unique_id) for f in _scan(root)] == [
+        ((ReasonCode.UNUSED_IMPORT_COLUMNS,), "model.p.stg")
+    ]
+
+
 def test_scan_leaves_the_upstream_blank_when_the_manifest_cannot_resolve_it(make_project):
     manifest = _manifest_json({"model.p.m": _node("m"), "model.pkg.m": _node("m", package="pkg")})
     root = make_project({"models/m.sql": DUPLICATE, "target/manifest.json": manifest})

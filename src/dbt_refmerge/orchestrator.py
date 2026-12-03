@@ -42,6 +42,7 @@ from dbt_refmerge.errors import (
     RefmergeError,
     SemanticError,
     SourceChangedError,
+    SourceParseError,
 )
 from dbt_refmerge.pruning import PrunedImport, apply_expected_pruning, plan_pruning
 from dbt_refmerge.rewrite import apply_edits, build_plan, plan_source_changes
@@ -323,7 +324,10 @@ def detect_source_duplicates(
         if duplicate_calls is None:
             return None
         first_call = duplicate_calls[0]
-        return lead(first_call, (), (exc.reason_code,), first_call.span.start_byte, FindingSeverity.INFO, exc.message)
+        cte_names = exc.cte_names if isinstance(exc, SourceParseError) else ()
+        return lead(
+            first_call, cte_names, (exc.reason_code,), first_call.span.start_byte, FindingSeverity.INFO, exc.message
+        )
     groups = classify_shared_relations(model)
 
     def relation_of(ctes: tuple[SourceCTE, ...]) -> RefCall:
@@ -412,7 +416,7 @@ class RefmergeService:
                     Finding(
                         model_unique_id=uid,
                         source_path=path,
-                        upstream_unique_id="",
+                        upstream_unique_id=_resolve_upstream(manifest, uid, call) if call is not None else "",
                         cte_names=tuple(cte.identifier.source_text for cte in pruned),
                         status=FindingStatus.NEEDS_COMPILED_ANALYSIS,
                         reason_codes=(ReasonCode.UNUSED_IMPORT_COLUMNS,),

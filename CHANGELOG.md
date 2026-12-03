@@ -49,7 +49,10 @@ Other changes:
   adapters; triple-quoted strings on BigQuery; `E'...'` strings on PostgreSQL, DuckDB and Materialize; and
   `q'[...]'` strings on Oracle. PostgreSQL standard strings and Athena keep a backslash literal. Parens
   inside strings and comments no longer cause `unbalanced CTE parens` or hide a CTE.
-- `UNSUPPORTED_IMPORT_SHAPE` scan findings name the imports involved instead of an empty `cte_names`.
+- `UNSUPPORTED_IMPORT_SHAPE` scan findings name the imports involved instead of an empty `cte_names`, and
+  informational `JINJA_BRANCH_CTE` leads name the CTE defined in alternative branches.
+- Column-pruning leads resolve `upstream_unique_id` through `target/manifest.json`, as duplicate-import
+  leads do, instead of leaving it empty.
 - A model's duplicate-import lead is no longer replaced by its column-pruning lead; both are reported.
 - Leads are ordered by file and then by line. In text output, informational leads follow all the leads that
   fail `--fail-on finding`, so those are never buried among them.

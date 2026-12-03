@@ -199,18 +199,23 @@ def finding_message(finding: Finding) -> str:
         return f"CTEs {ctes} can select only needed columns; verification is available on PostgreSQL only"
     if ReasonCode.TRANSFORM_SHARES_UPSTREAM in finding.reason_codes:
         return f"CTEs {ctes} all read {target}, but not all as plain imports; nothing to merge"
-    if ReasonCode.JINJA_BRANCH_CTE in finding.reason_codes and finding.cte_names:
+    if _not_analyzed(finding):
+        codes = ", ".join(code.value for code in finding.reason_codes)
+        detail = f": {finding.detail}" if finding.detail else ""
+        return f"{target} appears more than once, but dbt-refmerge cannot read this model ({codes}{detail})"
+    if ReasonCode.JINJA_BRANCH_CTE in finding.reason_codes:
         return (
             f"CTEs {ctes} import {target} however the model's Jinja if/else branches render; dbt-refmerge "
             "cannot rewrite a model that defines a CTE in alternative branches, so merge them by hand"
         )
-    if ReasonCode.UNSUPPORTED_IMPORT_SHAPE in finding.reason_codes and finding.cte_names:
+    if ReasonCode.UNSUPPORTED_IMPORT_SHAPE in finding.reason_codes:
         return f"CTEs {ctes} import {target} in a shape dbt-refmerge cannot merge; merge them by hand"
-    if finding.cte_names:
-        return f"CTEs {ctes} import {target}; run dbt-refmerge check to prove a merge"
-    codes = ", ".join(code.value for code in finding.reason_codes)
-    detail = f": {finding.detail}" if finding.detail else ""
-    return f"{target} appears more than once, but dbt-refmerge cannot read this model ({codes}{detail})"
+    return f"CTEs {ctes} import {target}; run dbt-refmerge check to prove a merge"
+
+
+def _not_analyzed(finding: Finding) -> bool:
+    """Whether the lead is for a model scan couldn't parse: information with the parser's message, or no CTEs."""
+    return not finding.cte_names or (finding.severity is FindingSeverity.INFO and bool(finding.detail))
 
 
 def _severity_prefix(finding: Finding) -> str:
@@ -248,7 +253,7 @@ def _finding_title(finding: Finding) -> str:
         return "dbt-refmerge: unused import columns"
     if ReasonCode.TRANSFORM_SHARES_UPSTREAM in finding.reason_codes:
         return "dbt-refmerge: shared upstream"
-    if not finding.cte_names:
+    if _not_analyzed(finding):
         return "dbt-refmerge: model not analyzed"
     return "dbt-refmerge: duplicate import CTEs"
 

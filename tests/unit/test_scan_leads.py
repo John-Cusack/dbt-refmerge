@@ -332,7 +332,7 @@ def test_an_import_repeated_inside_every_branch_names_each_definition_once(make_
         # Imported twice in the incremental rendering only: a lead, but not one that fails the hook.
         (
             ("{% else %}", "labels as (select id, label from {{ ref('lookups') }}),\n{% else %}"),
-            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, (), 4, "ref('events')", BRANCH_MESSAGE)],
+            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, ("base",), 4, "ref('events')", BRANCH_MESSAGE)],
         ),
         # Imported once in every rendering: the branches were read, so nothing is reported.
         (("", ""), []),
@@ -342,12 +342,12 @@ def test_an_import_repeated_inside_every_branch_names_each_definition_once(make_
                 "base as (select id, ts from {{ ref('events') }}),\n{% endif %}",
                 "base (id, ts) as (select id, ts from {{ ref('events') }}),\n{% endif %}",
             ),
-            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, (), 4, "ref('events')", BRANCH_MESSAGE)],
+            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, ("base",), 4, "ref('events')", BRANCH_MESSAGE)],
         ),
         # More renderings than scan reads (2**5 here): the information lead, as before.
         (
             ("with\n", "with\n" + "{% if a %}{% else %}{% endif %}" * 4),
-            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, (), 4, "ref('events')", BRANCH_MESSAGE)],
+            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, ("base",), 4, "ref('events')", BRANCH_MESSAGE)],
         ),
     ],
     ids=["one-rendering-only", "no-rendering", "unparseable-rendering", "too-many-renderings"],
@@ -362,6 +362,31 @@ def test_jinja_alternatives_that_do_not_all_import_twice_never_fail_the_hook(mak
     root = make_project({"models/m.sql": once.replace(old, new)})
 
     assert [entry[1:] for entry in _summary(_scan(root))] == expected
+
+
+def test_a_jinja_branch_information_lead_names_the_branch_cte_but_reads_as_not_analyzed(make_project):
+    only_once = (
+        INCREMENTAL.replace("labels as (select id, label from {{ ref('lookups') }})\n", "")
+        .replace("{% else %}", "labels as (select id, label from {{ ref('lookups') }}),\n{% else %}")
+        .replace(
+            "kinds as (select id, kind from {{ ref('lookups') }}),",
+            "kinds as (select id, kind from {{ ref('lookups') }})",
+        )
+    )
+    root = make_project({"models/m.sql": only_once})
+
+    text = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake")
+    github = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--format", "github")
+    (lead,) = json.loads(_cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--json").stdout)[
+        "findings"
+    ]
+
+    assert text.stdout == (
+        "models/m.sql:4: info: ref('events') appears more than once, but dbt-refmerge cannot read this model "
+        f"(JINJA_BRANCH_CTE: {BRANCH_MESSAGE})\n"
+    )
+    assert "title=dbt-refmerge%3A model not analyzed::" in github.stdout
+    assert (lead["cte_names"], lead["status"], lead["severity"]) == (["base"], "needs_compiled_analysis", "info")
 
 
 def test_the_cli_fails_the_hook_on_an_import_repeated_in_every_jinja_alternative(make_project):

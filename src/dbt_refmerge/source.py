@@ -488,6 +488,7 @@ def parse_source_model(
                 raise SourceParseError(
                     ReasonCode.JINJA_BRANCH_CTE,
                     f"CTE {name.text} is defined in alternative branches of a Jinja if block",
+                    cte_names=(name.text,),
                 )
             raise SourceParseError(ReasonCode.UNSUPPORTED_IMPORT_SHAPE, "duplicate CTE name")
         seen_identities[ident.identity.value] = name
