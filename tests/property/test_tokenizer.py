@@ -111,3 +111,32 @@ def test_bigquery_splits_well_formed_models(text, comment_texts):
 def test_postgres_dollar_quoted_strings_split(text, tag):
     body = _no_jinja(text).replace("$", "")
     _assert_splits(_model(f"${tag}${body}${tag}$", ["", "", ""], "v"), "postgres")
+
+
+def _triple_quoted(text: str, quote: str) -> str:
+    # BigQuery escapes with a backslash; a quote may stand alone, but three in a row would end the string.
+    body = _no_jinja(text).replace("\\", "\\\\").replace(quote, "\\" + quote)
+    return quote * 3 + body + quote * 3
+
+
+@given(payload, st.lists(payload, min_size=3, max_size=3), st.sampled_from(["'", '"']))
+@settings(max_examples=200)
+def test_bigquery_triple_quoted_strings_split(text, comment_texts, quote):
+    _assert_splits(_model(_triple_quoted(text, quote), _comments(comment_texts, ("#",)), "`v`"), "bigquery")
+
+
+@given(payload, st.sampled_from(["postgres", "duckdb", "materialize"]), st.sampled_from(["E", "e"]))
+@settings(max_examples=200)
+def test_postgres_escape_strings_split(text, dialect, prefix):
+    literal = prefix + _sql_string(text, backslash=True)
+    _assert_splits(_model(literal, ["", "", ""], "v"), dialect)
+
+
+@given(payload, st.sampled_from(["[]", "{}", "()", "<>", "!!", "##", "~~"]), st.sampled_from(["q", "Q", "nq", "Nq"]))
+@settings(max_examples=200)
+def test_oracle_q_quoted_strings_split(text, delimiters, prefix):
+    opening, closing = delimiters
+    body = _no_jinja(text).replace(closing + "'", closing + " '")  # the only sequence that ends the string
+    if opening == "{":
+        body = " " + body  # `{#` or `{%` would open a Jinja tag, in dbt as here
+    _assert_splits(_model(f"{prefix}'{opening}{body}{closing}'", ["", "", ""], '"V"'), "oracle")

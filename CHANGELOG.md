@@ -42,8 +42,9 @@ Other changes:
 - Strings and comments are lexed with each warehouse's own rules in `scan`, `check` and `fix`: backslash
   escapes on Snowflake, BigQuery, Databricks, Spark, Redshift and ClickHouse; `//` comments on Snowflake; `#`
   comments on BigQuery and ClickHouse; `$$` strings on Snowflake and `$tag$` strings on PostgreSQL-family
-  adapters. PostgreSQL standard strings and Athena keep a backslash literal. Parens inside strings and
-  comments no longer cause `unbalanced CTE parens` or hide a CTE.
+  adapters; triple-quoted strings on BigQuery; `E'...'` strings on PostgreSQL, DuckDB and Materialize; and
+  `q'[...]'` strings on Oracle. PostgreSQL standard strings and Athena keep a backslash literal. Parens
+  inside strings and comments no longer cause `unbalanced CTE parens` or hide a CTE.
 - `UNSUPPORTED_IMPORT_SHAPE` scan findings name the imports involved instead of an empty `cte_names`.
 - A model's duplicate-import lead is no longer replaced by its column-pruning lead; both are reported.
 - Type annotations in `pruning.py` work with newer sqlglot releases, whose `Column.parts` type made `mypy`

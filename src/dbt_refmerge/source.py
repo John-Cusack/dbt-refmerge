@@ -307,33 +307,55 @@ class Token:
     end: int
 
 
-def _token_re(
-    line_comments: tuple[str, ...] = ("--",),
-    backslash_quotes: str = "",
-    dollar_strings: Literal["", "raw", "tagged"] = "",
-) -> re.Pattern[str]:
-    """The masked-SQL tokenizer for one dialect's lexical rules.
+@dataclass(frozen=True)
+class _Lexicon:
+    """One dialect's lexical rules for strings and comments.
 
     ``line_comments`` are the markers that start a comment running to the end of the line.
     ``backslash_quotes`` lists the string quote characters inside which a backslash escapes the next
     character. ``dollar_strings`` is "raw" for Snowflake's ``$$...$$`` and "tagged" for PostgreSQL's
-    ``$tag$...$tag$``; neither escapes anything inside.
+    ``$tag$...$tag$``; neither escapes anything inside. ``triple_quotes`` reads BigQuery's strings between
+    three single or three double quotes, ``escape_strings`` PostgreSQL's ``E'...'`` (where a backslash
+    escapes), and ``q_quotes`` Oracle's ``q'[...]'`` with any delimiter.
     """
 
-    def quoted(quote: str) -> str:
+    line_comments: tuple[str, ...] = ("--",)
+    backslash_quotes: str = ""
+    dollar_strings: Literal["", "raw", "tagged"] = ""
+    triple_quotes: bool = False
+    escape_strings: bool = False
+    q_quotes: bool = False
+
+
+def _token_re(lexicon: _Lexicon = _Lexicon()) -> re.Pattern[str]:
+    """The masked-SQL tokenizer for one dialect's lexical rules."""
+
+    def quoted(quote: str, backslash: bool) -> str:
         q = re.escape(quote)
-        if quote in backslash_quotes:
+        if backslash:
             return rf"{q}(?:[^{q}\\]|{q}{q}|\\.)*(?:{q}|\\?\Z)"
         return rf"{q}(?:[^{q}]|{q}{q})*{q}?"
 
-    comments = [re.escape(marker) + r"[^\n]*" for marker in sorted(line_comments, key=len, reverse=True)]
+    comments = [re.escape(marker) + r"[^\n]*" for marker in sorted(lexicon.line_comments, key=len, reverse=True)]
     comments.append(r"/\*.*?\*/")
-    strings = [quoted("'"), quoted('"'), quoted("`")]
-    if dollar_strings == "raw":
+    strings = [quoted(quote, quote in lexicon.backslash_quotes) for quote in ("'", '"', "`")]
+    if lexicon.dollar_strings == "raw":
         strings.insert(0, r"\$\$.*?\$\$")
-    elif dollar_strings == "tagged":
+    elif lexicon.dollar_strings == "tagged":
         # The tag group always takes part (possibly empty): a backreference to a group that didn't never matches.
         strings.insert(0, r"\$(?P<dollar_tag>(?:[A-Za-z_][A-Za-z0-9_]*)?)\$.*?\$(?P=dollar_tag)\$")
+    if lexicon.triple_quotes:
+        # Before the one-quote forms, which would read ''' as an empty string and an opening quote.
+        strings[:0] = [rf"{q * 3}(?:[^{q}\\]|\\.|{q}(?!{q}{q}))*(?:{q * 3}|\\?\Z)" for q in ("'", '"')]
+    if lexicon.escape_strings:
+        # Before words, which would read the E as an identifier; inside a word, the word's match comes first.
+        strings.insert(0, "[Ee]" + quoted("'", backslash=True))
+    if lexicon.q_quotes:
+        # q'[...]', q'{...}', q'(...)', q'<...>', or any other character repeated before the closing quote.
+        strings.insert(
+            0,
+            r"[Nn]?[Qq]'(?:\[.*?\]|\{.*?\}|\(.*?\)|<.*?>|(?P<q_delimiter>[^\s\[{(<]).*?(?P=q_delimiter))'",
+        )
     return re.compile(
         r"(?P<space>\s+)"
         rf"|(?P<comment>{'|'.join(comments)})"
@@ -347,37 +369,37 @@ def _token_re(
 _TOKEN_RE = _token_re()
 
 
-# Each warehouse's own string and comment rules, by sqlglot dialect name: line-comment markers, the string
-# quotes in which a backslash escapes the next character, and dollar-quoted strings. Written out rather than
-# read from sqlglot, whose tokenizers vary between releases and mix in other engines' rules (Athena's lists
-# Hive's backslash escapes, but Athena queries run on Trino, where a backslash is an ordinary character).
+# Each warehouse's own string and comment rules, by sqlglot dialect name. Written out rather than read from
+# sqlglot, whose tokenizers vary between releases and mix in other engines' rules (Athena's lists Hive's
+# backslash escapes, but Athena queries run on Trino, where a backslash is an ordinary character).
 # PostgreSQL standard strings, and every dialect not listed, keep a backslash literal.
-_LEXICONS: dict[str, tuple[tuple[str, ...], str, Literal["", "raw", "tagged"]]] = {
-    "snowflake": (("--", "//"), "'", "raw"),
-    "bigquery": (("--", "#"), "'\"", ""),
-    "databricks": (("--",), "'\"", ""),
-    "spark": (("--",), "'\"", ""),
-    "redshift": (("--",), "'", "tagged"),
-    "clickhouse": (("--", "#"), "'", "tagged"),
-    "postgres": (("--",), "", "tagged"),
-    "duckdb": (("--",), "", "tagged"),
-    "materialize": (("--",), "", "tagged"),
+_LEXICONS: dict[str, _Lexicon] = {
+    "snowflake": _Lexicon(("--", "//"), "'", "raw"),
+    "bigquery": _Lexicon(("--", "#"), "'\"", triple_quotes=True),
+    "databricks": _Lexicon(("--",), "'\""),
+    "spark": _Lexicon(("--",), "'\""),
+    "redshift": _Lexicon(("--",), "'", "tagged"),
+    "clickhouse": _Lexicon(("--", "#"), "'", "tagged"),
+    "postgres": _Lexicon(("--",), "", "tagged", escape_strings=True),
+    "duckdb": _Lexicon(("--",), "", "tagged", escape_strings=True),
+    "materialize": _Lexicon(("--",), "", "tagged", escape_strings=True),
+    "oracle": _Lexicon(q_quotes=True),
 }
 
 
 @functools.cache
 def _dialect_token_re(dialect: str) -> re.Pattern[str]:
-    line_comments, backslash_quotes, dollar_strings = _LEXICONS.get(dialect, (("--",), "", ""))
-    return _token_re(line_comments, backslash_quotes, dollar_strings)
+    return _token_re(_LEXICONS.get(dialect, _Lexicon()))
 
 
 def tokenize_masked(masked_text: str, dialect: str | None = None) -> list[Token]:
     """Tokens of masked SQL. Without a dialect, only ``--`` and ``/* */`` comments and quote-doubling
     escapes are known; pass the sqlglot dialect to lex the warehouse's own strings and comments
-    (Snowflake ``//`` comments and ``$$...$$`` strings, backslash escapes where the warehouse has them)."""
+    (Snowflake ``//`` comments and ``$$...$$`` strings, BigQuery triple-quoted strings, PostgreSQL ``E''``
+    strings, Oracle ``q''`` strings, backslash escapes where the warehouse has them)."""
     pattern = _TOKEN_RE if dialect is None else _dialect_token_re(dialect)
     # Every char matches some group, so the tokens tile the text. lastgroup is the outermost group that
-    # matched, which closes last, so a dollar-quote tag group never names the token.
+    # matched, which closes last, so a dollar-quote tag or q-quote delimiter group never names the token.
     return [
         Token(kind=m.lastgroup or "punct", text=m.group(), start=m.start(), end=m.end())
         for m in pattern.finditer(masked_text)

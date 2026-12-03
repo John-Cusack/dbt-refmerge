@@ -43,7 +43,7 @@ Reads every `.sql` file under the project's `model-paths`. It reports a lead for
 
 A model whose SQL doesn't start like a query, such as a Snowflake semantic view, is skipped. The first SQL word must be `with`, `select`, `from` or `values` (or the SQL starts with `(`), ignoring comments, Jinja tags, and the bodies of `{% set %}` blocks, macros and calls. A model whose SQL starts after a Jinja expression other than `config()` is always read, since the expression may render the start of the query.
 
-Strings and comments are read with the dialect's own rules: backslash escapes in strings on Snowflake, BigQuery, Databricks, Spark, Redshift and ClickHouse; `//` comments on Snowflake; `#` comments on BigQuery and ClickHouse; `$$...$$` strings on Snowflake and `$tag$...$tag$` strings on PostgreSQL-family adapters. Everywhere else, including PostgreSQL standard strings and Athena, a backslash is an ordinary character.
+Strings and comments are read with the dialect's own rules: backslash escapes in strings on Snowflake, BigQuery, Databricks, Spark, Redshift and ClickHouse; `//` comments on Snowflake; `#` comments on BigQuery and ClickHouse; `$$...$$` strings on Snowflake and `$tag$...$tag$` strings on PostgreSQL-family adapters; triple-quoted strings on BigQuery; `E'...'` strings, with backslash escapes, on PostgreSQL, DuckDB and Materialize; and `q'[...]'` strings (with any delimiter) on Oracle. Everywhere else, including PostgreSQL standard strings and Athena, a backslash is an ordinary character.
 
 Some leads are information only (`info` in the output), and `--fail-on finding` never counts them:
 
