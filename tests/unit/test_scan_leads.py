@@ -13,7 +13,14 @@ from dbt_refmerge.config import AppConfig
 from dbt_refmerge.domain import ReasonCode
 from dbt_refmerge.errors import SourceParseError
 from dbt_refmerge.orchestrator import RefmergeService, ScanRequest, detect_source_duplicates
-from dbt_refmerge.source import describe_call, is_query_model, is_transform_cte, parse_source_model
+from dbt_refmerge.source import (
+    _AGGREGATE_FUNCTIONS,
+    _TRANSFORM_CLAUSES,
+    describe_call,
+    is_query_model,
+    is_transform_cte,
+    parse_source_model,
+)
 
 
 def _scan(root: Path, adapter: str = "snowflake"):
@@ -1000,3 +1007,47 @@ def test_describe_call_reads_like_the_source(call, expected):
     (cte,) = model.ctes
     assert cte.ref_call is not None
     assert describe_call(cte.ref_call) == expected
+
+
+# ---------------------------------------------------------------- every transform word counts
+
+# One clause per transform word, each the only transform word in its CTE.
+_CLAUSE_EXAMPLES = {
+    "JOIN": "join {{ ref('y') }} using (k)",
+    "GROUP": "group by k",
+    "HAVING": "having k > 1",
+    "QUALIFY": "qualify k = 1",
+    "WINDOW": "window w as (partition by k)",
+    "UNION": "union all select 1",
+    "INTERSECT": "intersect select 1",
+    "EXCEPT": "except select 1",
+    "MINUS": "minus select 1",
+    "LIMIT": "limit 10",
+    "FETCH": "fetch first 10 rows only",
+    "PIVOT": "pivot (sum(v) for k in (1, 2))",
+    "UNPIVOT": "unpivot (v for k in (c1, c2))",
+    "LATERAL": ", lateral flatten(input => v)",
+    "MATCH_RECOGNIZE": "match_recognize (partition by k pattern (a) define a as true)",
+}
+
+
+def _second_cte_is_a_transform(body: str) -> bool:
+    model = parse_source_model(f"with a as (select k from {{{{ ref('x') }}}}), b as ({body}) select 1".encode())
+    return is_transform_cte(model, model.ctes[1])
+
+
+def test_every_transform_clause_has_an_example():
+    assert set(_CLAUSE_EXAMPLES) == set(_TRANSFORM_CLAUSES)
+
+
+@pytest.mark.parametrize("word", sorted(_TRANSFORM_CLAUSES))
+def test_each_transform_clause_alone_makes_a_cte_a_transformation(word):
+    base = "select k, v from {{ ref('x') }} as t"
+    assert not _second_cte_is_a_transform(f"{base} where k > 0")
+    assert _second_cte_is_a_transform(f"{base} {_CLAUSE_EXAMPLES[word]}")
+
+
+@pytest.mark.parametrize("function", sorted(_AGGREGATE_FUNCTIONS))
+def test_each_aggregate_function_alone_makes_a_cte_a_transformation(function):
+    assert not _second_cte_is_a_transform(f"select k, {function.lower()} as v from {{{{ ref('x') }}}}")
+    assert _second_cte_is_a_transform(f"select k, {function.lower()}(v) as n from {{{{ ref('x') }}}}")
