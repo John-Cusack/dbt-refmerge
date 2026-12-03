@@ -330,7 +330,7 @@ select a.id from a join b using (id)
             ("a", "b"),
             3,
             "ref('events')",
-            BRANCH_MESSAGE,
+            "CTE a is defined in alternative branches of a Jinja if block",
         )
     ]
 

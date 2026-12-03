@@ -1019,11 +1019,14 @@ def cte_relation(model: ParsedSourceModel, cte: SourceCTE) -> RefCall | None:
     return contained[0] if len(contained) == 1 else None
 
 
-def _call_key(call: RefCall) -> tuple[object, ...]:
-    return (call.kind, call.package, call.name, call.source_name, call.version)
+def _call_key(call: RefCall, project_name: str | None = None) -> tuple[object, ...]:
+    package = call.package or project_name if call.kind == "ref" else call.package
+    return (call.kind, package, call.name, call.source_name, call.version)
 
 
-def shared_relation_groups(model: ParsedSourceModel) -> tuple[tuple[SourceCTE, ...], ...]:
+def shared_relation_groups(
+    model: ParsedSourceModel, project_name: str | None = None
+) -> tuple[tuple[SourceCTE, ...], ...]:
     """CTEs grouped by the literal relation they read, for every relation two or more CTEs read.
 
     An unsupported CTE counts only when exactly one literal call could be its input. Groups and their
@@ -1033,7 +1036,7 @@ def shared_relation_groups(model: ParsedSourceModel) -> tuple[tuple[SourceCTE, .
     for cte in model.ctes:
         call = cte_relation(model, cte)
         if call is not None:
-            grouped.setdefault(_call_key(call), []).append(cte)
+            grouped.setdefault(_call_key(call, project_name), []).append(cte)
     return tuple(tuple(group) for group in grouped.values() if len(group) >= 2)
 
 
@@ -1189,12 +1192,12 @@ class SharedRelations:
     transforms: tuple[tuple[tuple[SourceCTE, ...], tuple[SourceCTE, ...]], ...]
 
 
-def classify_shared_relations(model: ParsedSourceModel) -> SharedRelations:
+def classify_shared_relations(model: ParsedSourceModel, project_name: str | None = None) -> SharedRelations:
     """Split every relation two or more CTEs read into duplicate imports, unsupported imports and transforms."""
     unsupported: list[tuple[SourceCTE, ...]] = []
     duplicates: list[tuple[SourceCTE, ...]] = []
     transforms: list[tuple[tuple[SourceCTE, ...], tuple[SourceCTE, ...]]] = []
-    for group in shared_relation_groups(model):
+    for group in shared_relation_groups(model, project_name):
         imports = tuple(cte for cte in group if not is_transform_cte(model, cte))
         if len(imports) < 2:
             transforms.append((group, tuple(cte for cte in group if cte not in imports)))

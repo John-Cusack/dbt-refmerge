@@ -234,7 +234,7 @@ def _imported_twice(
 ) -> dict[tuple[object, ...], tuple[RefCall, tuple[SourceCTE, ...], bool]]:
     """Every relation the model imports two or more times, by its call as written: the call, the imports, and
     whether one of them is written in a shape that can't be merged."""
-    groups = classify_shared_relations(model)
+    groups = classify_shared_relations(model, project_name)
     found: dict[tuple[object, ...], tuple[RefCall, tuple[SourceCTE, ...], bool]] = {}
     for imports, unsupported in [*((g, True) for g in groups.unsupported), *((g, False) for g in groups.duplicates)]:
         call = cte_relation(model, imports[0])
@@ -360,7 +360,7 @@ def detect_source_duplicates(
             first_call, cte_names, (exc.reason_code,), first_call.span.start_byte, FindingSeverity.INFO, exc.message
         )
     model = parsed
-    groups = classify_shared_relations(model)
+    groups = classify_shared_relations(model, project_name)
 
     def relation_of(ctes: tuple[SourceCTE, ...]) -> RefCall:
         call = cte_relation(model, ctes[0])
