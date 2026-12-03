@@ -147,6 +147,22 @@ def _model_paths(project_dir: Path) -> list[str]:
     return ["models"]
 
 
+def _project_name(project_dir: Path) -> str | None:
+    import yaml
+
+    for filename in ("dbt_project.yml", "dbt_project.yaml"):
+        path = project_dir / filename
+        if not path.is_file():
+            continue
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            return None
+        name = raw.get("name") if isinstance(raw, dict) else None
+        return name if isinstance(name, str) else None
+    return None
+
+
 def discover_model_files(project_dir: Path) -> list[Path]:
     """SQL files under the project's model paths. Paths escaping the project are ignored."""
     root = project_dir.resolve()
@@ -213,27 +229,35 @@ def _resolve_upstream(manifest: ManifestView | None, model_uid: str, call: RefCa
         return ""
 
 
-def _imported_twice(model: ParsedSourceModel) -> dict[str, tuple[RefCall, tuple[SourceCTE, ...], bool]]:
+def _imported_twice(
+    model: ParsedSourceModel, project_name: str | None
+) -> dict[tuple[object, ...], tuple[RefCall, tuple[SourceCTE, ...], bool]]:
     """Every relation the model imports two or more times, by its call as written: the call, the imports, and
     whether one of them is written in a shape that can't be merged."""
     groups = classify_shared_relations(model)
-    found: dict[str, tuple[RefCall, tuple[SourceCTE, ...], bool]] = {}
+    found: dict[tuple[object, ...], tuple[RefCall, tuple[SourceCTE, ...], bool]] = {}
     for imports, unsupported in [*((g, True) for g in groups.unsupported), *((g, False) for g in groups.duplicates)]:
         call = cte_relation(model, imports[0])
         assert call is not None  # every grouped CTE reads one literal relation
-        found.setdefault(describe_call(call), (call, imports, unsupported))
+        package = call.package or project_name if call.kind == "ref" else call.package
+        identity = (call.kind, package, call.name, call.source_name, call.version)
+        found.setdefault(identity, (call, imports, unsupported))
     return found
 
 
 def _imported_twice_in_each_alternative(
-    source: bytes, fold_unquoted: FoldRule, dialect: str | None
-) -> list[dict[str, tuple[RefCall, tuple[SourceCTE, ...], bool]]] | None:
+    source: bytes, fold_unquoted: FoldRule, dialect: str | None, project_name: str | None
+) -> list[dict[tuple[object, ...], tuple[RefCall, tuple[SourceCTE, ...], bool]]] | None:
     """``_imported_twice`` for each rendering of the model's Jinja if/else branches, or None when there are no
     alternatives to read or one of them can't be parsed either."""
     found = []
     for alternative in jinja_alternatives(source):
         try:
-            found.append(_imported_twice(parse_source_model(alternative, fold_unquoted=fold_unquoted, dialect=dialect)))
+            found.append(
+                _imported_twice(
+                    parse_source_model(alternative, fold_unquoted=fold_unquoted, dialect=dialect), project_name
+                )
+            )
         except RefmergeError:
             return None
     return found or None
@@ -247,6 +271,7 @@ def detect_source_duplicates(
     fold_unquoted: FoldRule = "lower",
     dialect: str | None = None,
     parsed: ParsedSourceModel | RefmergeError | None = None,
+    project_name: str | None = None,
 ) -> Finding | None:
     """The scan lead for CTEs that read one relation, or None. ``parsed`` is ``source`` already parsed, or the
     parser's refusal of it; without it the source is parsed here.
@@ -294,7 +319,7 @@ def detect_source_duplicates(
     if isinstance(parsed, RefmergeError):
         exc = parsed
         per_alternative = (
-            _imported_twice_in_each_alternative(source, fold_unquoted, dialect)
+            _imported_twice_in_each_alternative(source, fold_unquoted, dialect, project_name)
             if exc.reason_code is ReasonCode.JINJA_BRANCH_CTE
             else None
         )
@@ -395,6 +420,7 @@ class RefmergeService:
             profile=request.config.profile,
             target=request.config.target,
         )
+        project_name = (manifest.metadata.project_name if manifest is not None else None) or _project_name(project_dir)
         nodes_by_path = {
             node.original_file_path.replace("\\", "/"): node.unique_id
             for node in (_project_models(manifest) if manifest is not None else [])
@@ -412,7 +438,9 @@ class RefmergeService:
                     continue  # e.g. a semantic view: DDL, not a query, so there are no imports to read
             rel = path.relative_to(project_dir).as_posix()
             uid = nodes_by_path.get(rel, f"model.{path.stem}")
-            finding = detect_source_duplicates(data, manifest, uid, path, spec.fold_unquoted, dialect, parsed_source)
+            finding = detect_source_duplicates(
+                data, manifest, uid, path, spec.fold_unquoted, dialect, parsed_source, project_name
+            )
             if finding is not None:
                 findings.append(finding)
             if isinstance(parsed_source, RefmergeError):

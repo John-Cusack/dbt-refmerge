@@ -309,6 +309,32 @@ def test_scan_reads_each_jinja_alternative_and_reports_an_import_repeated_in_eve
     ]
 
 
+def test_jinja_alternatives_match_implicit_and_explicit_project_refs(make_project):
+    model = """with
+{% if is_incremental() %}
+a as (select id from {{ ref('events') }}),
+b as (select id from {{ ref('pkg', 'events') }}),
+{% else %}
+a as (select id from {{ ref('pkg', 'events') }}),
+b as (select id from {{ ref('events') }}),
+{% endif %}
+select a.id from a join b using (id)
+"""
+    root = make_project({"models/m.sql": model}, name="pkg")
+
+    assert _summary(_scan(root)) == [
+        (
+            "m.sql",
+            (ReasonCode.NEEDS_COMPILED_ANALYSIS, ReasonCode.JINJA_BRANCH_CTE),
+            FindingSeverity.FINDING,
+            ("a", "b"),
+            3,
+            "ref('events')",
+            BRANCH_MESSAGE,
+        )
+    ]
+
+
 def test_an_import_repeated_inside_every_branch_names_each_definition_once(make_project):
     model = (
         "with\n{% if is_incremental() %}\n"
