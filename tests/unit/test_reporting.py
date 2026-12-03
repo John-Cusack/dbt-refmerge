@@ -248,7 +248,7 @@ def test_scan_report_json_shape():
         "schema_version": "1",
         "command": "scan",
         "project_dir": str(Path("proj")),
-        "summary": {"findings": 2, "info": 0},
+        "summary": {"findings": 2, "info": 0, "failing": 2},
         "findings": [
             {
                 "model_unique_id": "model.p.orders",
@@ -279,7 +279,11 @@ def test_scan_report_json_shape():
 
 
 def test_scan_report_json_without_findings():
-    assert scan_report_json(ScanReport(findings=()), project_dir=Path("proj"))["summary"] == {"findings": 0, "info": 0}
+    assert scan_report_json(ScanReport(findings=()), project_dir=Path("proj"))["summary"] == {
+        "findings": 0,
+        "info": 0,
+        "failing": 0,
+    }
 
 
 def test_render_human_check_includes_diff_only_when_present():

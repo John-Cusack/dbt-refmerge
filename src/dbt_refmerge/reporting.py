@@ -167,6 +167,7 @@ def scan_report_json(report: ScanReport, *, project_dir: Path) -> dict[str, Any]
         "summary": {
             "findings": len(report.findings),
             "info": sum(f.severity is FindingSeverity.INFO for f in report.findings),
+            "failing": sum(f.severity is FindingSeverity.FINDING for f in report.findings),
         },
         "findings": [
             {

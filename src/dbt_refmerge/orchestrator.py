@@ -265,13 +265,14 @@ def detect_source_duplicates(
         line_byte: int,
         severity: FindingSeverity = FindingSeverity.FINDING,
         detail: str = "",
+        status: FindingStatus = FindingStatus.NEEDS_COMPILED_ANALYSIS,
     ) -> Finding:
         return Finding(
             model_unique_id=model_uid,
             source_path=source_path,
             upstream_unique_id=_resolve_upstream(manifest, model_uid, call),
             cte_names=cte_names,
-            status=FindingStatus.NEEDS_COMPILED_ANALYSIS,
+            status=status,
             reason_codes=codes,
             line=_line_of(source, line_byte),
             severity=severity,
@@ -314,6 +315,7 @@ def detect_source_duplicates(
                     (code, ReasonCode.JINJA_BRANCH_CTE),
                     branch_imports[0].cte_span.start_byte,
                     detail=exc.message,
+                    status=FindingStatus.NOT_ELIGIBLE,  # check never rewrites such a model
                 )
         # The parser can't tell an import from any other use of a relation, so a model it cannot read is
         # only information, and only worth giving when it may name one relation in two literal calls.
@@ -347,6 +349,7 @@ def detect_source_duplicates(
             (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
             transforms[0].cte_span.start_byte,
             FindingSeverity.INFO,
+            status=FindingStatus.NOT_ELIGIBLE,  # nothing to merge
         )
     return None
 

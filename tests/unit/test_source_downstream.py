@@ -178,7 +178,7 @@ def test_scan_mixed_supported_and_unsupported_duplicate_imports():
     assert finding is not None
     # `distinct` makes `b` a transformation, not an import: information that names both CTEs.
     assert (finding.status, finding.cte_names, finding.reason_codes, finding.severity, finding.line) == (
-        FindingStatus.NEEDS_COMPILED_ANALYSIS,
+        FindingStatus.NOT_ELIGIBLE,
         ("a", "b"),
         (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
         FindingSeverity.INFO,

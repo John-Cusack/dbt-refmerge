@@ -36,7 +36,7 @@ def test_scan_json_lists_findings(make_project):
     result = _invoke("scan", "--project-dir", str(root), "--adapter", "postgres", "--json")
 
     payload = json.loads(result.stdout)
-    assert (payload["command"], payload["summary"]) == ("scan", {"findings": 1, "info": 0})
+    assert (payload["command"], payload["summary"]) == ("scan", {"findings": 1, "info": 0, "failing": 1})
     assert payload["findings"][0]["cte_names"] == ["a", "b"]
 
 
@@ -102,7 +102,7 @@ def test_unset_flags_do_not_override_config_file(make_project):
     result = _invoke("scan", "--project-dir", str(root), "--adapter", "postgres")
 
     assert result.exit_code == 2
-    assert json.loads(result.stdout)["summary"] == {"findings": 1, "info": 0}
+    assert json.loads(result.stdout)["summary"] == {"findings": 1, "info": 0, "failing": 1}
 
 
 def test_configuration_error_exits_1(tmp_path):

@@ -375,6 +375,14 @@ def test_the_cli_fails_the_hook_on_an_import_repeated_in_every_jinja_alternative
         "branches render; dbt-refmerge cannot rewrite a model that defines a CTE in alternative branches, so "
         "merge them by hand\n"
     )
+    payload = json.loads(_cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--json").stdout)
+    assert payload["summary"] == {"findings": 1, "info": 0, "failing": 1}
+    (lead,) = payload["findings"]
+    assert (lead["status"], lead["reason_codes"], lead["cte_names"]) == (
+        "not_eligible",
+        ["NEEDS_COMPILED_ANALYSIS", "JINJA_BRANCH_CTE"],
+        ["kinds", "labels"],
+    )
 
 
 # ---------------------------------------------------------------- fallback precision
@@ -806,7 +814,7 @@ def test_information_never_fails_scan_and_reads_as_info(make_project):
     )
     assert github.stdout.startswith("::notice file=")
     assert "title=dbt-refmerge%3A shared upstream::" in github.stdout
-    assert payload["summary"] == {"findings": 1, "info": 1}
+    assert payload["summary"] == {"findings": 1, "info": 1, "failing": 0}
     assert payload["findings"][0]["severity"] == "info"
 
     (root / "models" / "dup.sql").write_text(

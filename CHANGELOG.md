@@ -29,6 +29,10 @@ New JSON fields (`scan --json`):
 - `findings[].relation`: the `ref()` or `source()` call involved, as it reads in source, e.g. `ref('orders')`.
 - `findings[].detail`: the parser's message when a model couldn't be parsed, otherwise `""`.
 - `summary.info`: how many leads have severity `info`. `summary.findings` still counts every lead.
+- `summary.failing`: how many leads have severity `finding`, so a script can gate on it exactly as
+  `--fail-on finding` does.
+- `findings[].status` is `not_eligible` for `TRANSFORM_SHARES_UPSTREAM` leads and for imports found in every
+  rendering of a model's Jinja branches: there is nothing for `check` to do with either.
 
 Other changes:
 - `check` tells imports from transformations the way `scan` does. A CTE that aggregates, joins or otherwise
