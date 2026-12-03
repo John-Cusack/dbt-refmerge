@@ -54,6 +54,9 @@ Other changes:
 - Column-pruning leads resolve `upstream_unique_id` through `target/manifest.json`, as duplicate-import
   leads do, instead of leaving it empty.
 - A model's duplicate-import lead is no longer replaced by its column-pruning lead; both are reported.
+- SQL inside a `{% set %}` block, a macro or a call block (a grant, a SQL header, an introspection query) is no
+  longer read as the model's query in `scan`, `check` and `fix`. A model starting with such a block used to
+  have its real CTE list ignored, so its duplicate imports were never found.
 - Leads are ordered by file and then by line. In text output, informational leads follow all the leads that
   fail `--fail-on finding`, so those are never buried among them.
 - Type annotations in `pruning.py` work with newer sqlglot releases, whose `Column.parts` type made `mypy`

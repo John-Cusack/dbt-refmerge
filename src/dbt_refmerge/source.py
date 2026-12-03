@@ -454,6 +454,24 @@ class ParsedSourceModel:
 
 
 _MAIN_QUERY_KEYWORDS = frozenset({"SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "TABLE", "VALUES"})
+# Block tags whose body is not model SQL: `{% set x %}...{% endset %}` captures text into a variable, and
+# macro and call bodies render only where they are called.
+_NON_OUTPUT_BLOCK = re.compile(rb"\{%[-+]?\s*(?:(set)\s+[\w.,\s]+?[-+]?%\}|(macro|call)\b|(endset|endmacro|endcall)\b)")
+
+
+def _non_output_ranges(masked: MaskedSource) -> list[tuple[int, int]]:
+    """Byte ranges of the bodies of ``{% set %}`` blocks, macros and calls: SQL text that isn't the model's."""
+    hidden: list[tuple[int, int]] = []
+    open_blocks: list[int] = []
+    for jinja in masked.jinja_spans:
+        tag = _NON_OUTPUT_BLOCK.match(jinja.text) if jinja.kind == "statement" else None
+        if tag is None:
+            continue
+        if tag.group(3) is None:
+            open_blocks.append(jinja.span.end_byte)
+        else:  # a stray end tag hides nothing
+            hidden.append((open_blocks.pop() if open_blocks else jinja.span.start_byte, jinja.span.start_byte))
+    return hidden
 
 
 def parse_source_model(
@@ -465,6 +483,10 @@ def parse_source_model(
     masked = mask_jinja(decoded)
     tokens = tokenize_masked(masked.masked_text, dialect)
     sig = _significant(tokens)
+    # SQL in a `{% set %}` block, macro or call body (a grant, a header, an introspection query) is not the model's
+    # query, so its words never start or end the CTE list.
+    if hidden := _non_output_ranges(masked):
+        sig = [t for t in sig if not any(start <= decoded.char_to_byte[t.start] < end for start, end in hidden)]
     # The CTE list follows the first WITH, unless a SELECT comes first.
     with_idx = next(
         (idx for idx, tok in enumerate(sig) if tok.kind == "word" and tok.text.upper() in ("WITH", "SELECT")),
@@ -1195,9 +1217,6 @@ def has_unsupported_duplicate_candidates(model: ParsedSourceModel) -> bool:
 
 
 _QUERY_STARTS = frozenset({"WITH", "SELECT", "FROM", "VALUES"})
-# Block tags whose body is not model SQL: `{% set x %}...{% endset %}` captures text into a variable, and
-# macro and call bodies render only where they are called.
-_NON_OUTPUT_BLOCK = re.compile(rb"\{%[-+]?\s*(?:(set)\s+[\w.,\s]+?[-+]?%\}|(macro|call)\b|(endset|endmacro|endcall)\b)")
 _CONFIG_CALL = re.compile(rb"\{\{[-+]?\s*config\s*\(")
 
 
@@ -1214,16 +1233,7 @@ def is_query_model(data: bytes, dialect: str | None = None) -> bool:
         masked = mask_jinja(decode_source(data), reject_sentinel_names=False)
     except SourceParseError:
         return True
-    hidden: list[tuple[int, int]] = []  # byte ranges of non-output block bodies
-    open_blocks: list[int] = []
-    for jinja in masked.jinja_spans:
-        tag = _NON_OUTPUT_BLOCK.match(jinja.text) if jinja.kind == "statement" else None
-        if tag is None:
-            continue
-        if tag.group(3) is None:
-            open_blocks.append(jinja.span.end_byte)
-        else:  # a stray end tag hides nothing
-            hidden.append((open_blocks.pop() if open_blocks else jinja.span.start_byte, jinja.span.start_byte))
+    hidden = _non_output_ranges(masked)
     char_to_byte = masked.decoded.char_to_byte
     first = next(
         (

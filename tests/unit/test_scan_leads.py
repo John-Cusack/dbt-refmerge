@@ -163,8 +163,12 @@ def test_scan_skips_a_non_query_model_even_when_its_columns_could_be_pruned(make
         "{% call set_sql_header(config) %}\ncreate or replace temporary function to_bool(s varchar) returns boolean "
         "as 'lower(s) = ''yes''';\n{%- endcall %}\n",
         "{%- call statement('cols', fetch_result=True) -%} show columns in table {{ ref('events') }} {%- endcall -%}\n",
+        # SQL captured by a set block used to be read as the model's query, hiding the duplicates after it.
+        "{% set grants %}grant select on {{ this }} to role reporting{% endset %}\n",
+        "{%- set prior -%}\nwith old as (select id from {{ ref('archive') }}) select * from old\n{%- endset -%}\n",
+        "{% macro cols() %}select id, ts{% endmacro %}\n",
     ],
-    ids=["set-sql-header", "statement-call"],
+    ids=["set-sql-header", "statement-call", "set-block-grant", "set-block-with-a-cte", "macro-block"],
 )
 def test_scan_keeps_query_models_after_jinja_call_blocks(make_project, header):
     body = (
