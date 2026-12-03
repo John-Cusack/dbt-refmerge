@@ -251,23 +251,130 @@ def test_other_repeated_cte_names_stay_duplicate_cte_names(definitions):
     )
 
 
-def test_scan_reports_a_jinja_branch_model_only_when_it_names_a_relation_twice(make_project):
+BRANCH_MESSAGE = "CTE base is defined in alternative branches of a Jinja if block"
+
+# The common incremental-model idiom: one CTE defined in both branches, then imports outside the block.
+INCREMENTAL = """{{ config(materialized='incremental') }}
+with
+{% if is_incremental() %}
+base as (select id, ts from {{ ref('events') }} where ts > (select max(ts) from {{ this }})),
+{% else %}
+base as (select id, ts from {{ ref('events') }}),
+{% endif %}
+kinds as (select id, kind from {{ ref('lookups') }}),
+labels as (select id, label from {{ ref('lookups') }})
+select base.id, kinds.kind, labels.label from base join kinds using (id) join labels using (id)
+"""
+
+
+def test_scan_reads_each_jinja_alternative_and_reports_an_import_repeated_in_every_one(make_project):
     second_read = BRANCHED.replace(
         "{% endif %}\n", "{% endif %}\n, lookup as (select event_id from {{ ref('events') }})\n"
     )
-    root = make_project({"models/single.sql": BRANCHED, "models/twice.sql": second_read})
+    root = make_project(
+        {"models/single.sql": BRANCHED, "models/twice.sql": second_read, "models/incremental.sql": INCREMENTAL}
+    )
 
     assert _summary(_scan(root)) == [
         (
+            "incremental.sql",
+            (ReasonCode.NEEDS_COMPILED_ANALYSIS, ReasonCode.JINJA_BRANCH_CTE),
+            FindingSeverity.FINDING,
+            ("kinds", "labels"),
+            8,
+            "ref('lookups')",
+            BRANCH_MESSAGE,
+        ),
+        (
+            # `src` selects *, a shape that can't be merged, beside `lookup` in both renderings.
             "twice.sql",
-            (ReasonCode.JINJA_BRANCH_CTE,),
-            FindingSeverity.INFO,
-            (),
+            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE, ReasonCode.JINJA_BRANCH_CTE),
+            FindingSeverity.FINDING,
+            ("src", "lookup"),
             1,
             "ref('events')",
-            "CTE base is defined in alternative branches of a Jinja if block",
+            BRANCH_MESSAGE,
+        ),
+    ]
+
+
+def test_an_import_repeated_inside_every_branch_names_each_definition_once(make_project):
+    model = (
+        "with\n{% if is_incremental() %}\n"
+        "base as (select id, ts from {{ ref('events') }} where ts > 1),\n"
+        "amounts as (select id, amount from {{ ref('events') }} where ts > 1),\n"
+        "{% else %}\n"
+        "base as (select id, ts from {{ ref('events') }}),\n"
+        "amounts as (select id, amount::int as amount from {{ ref('events') }}),\n"
+        "{% endif %}\n"
+        "final as (select base.id, amounts.amount from base join amounts using (id))\n"
+        "select * from final\n"
+    )
+    root = make_project({"models/m.sql": model})
+
+    # One rendering can't be merged as written (the cast), so the lead fails closed.
+    assert _summary(_scan(root)) == [
+        (
+            "m.sql",
+            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE, ReasonCode.JINJA_BRANCH_CTE),
+            FindingSeverity.FINDING,
+            ("base", "amounts"),
+            3,
+            "ref('events')",
+            BRANCH_MESSAGE,
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        # Imported twice in the incremental rendering only: a lead, but not one that fails the hook.
+        (
+            ("{% else %}", "labels as (select id, label from {{ ref('lookups') }}),\n{% else %}"),
+            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, (), 4, "ref('events')", BRANCH_MESSAGE)],
+        ),
+        # Imported once in every rendering: the branches were read, so nothing is reported.
+        (("", ""), []),
+        # An alternative the parser can't read either: the information lead, as before.
+        (
+            (
+                "base as (select id, ts from {{ ref('events') }}),\n{% endif %}",
+                "base (id, ts) as (select id, ts from {{ ref('events') }}),\n{% endif %}",
+            ),
+            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, (), 4, "ref('events')", BRANCH_MESSAGE)],
+        ),
+        # More renderings than scan reads (2**5 here): the information lead, as before.
+        (
+            ("with\n", "with\n" + "{% if a %}{% else %}{% endif %}" * 4),
+            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, (), 4, "ref('events')", BRANCH_MESSAGE)],
+        ),
+    ],
+    ids=["one-rendering-only", "no-rendering", "unparseable-rendering", "too-many-renderings"],
+)
+def test_jinja_alternatives_that_do_not_all_import_twice_never_fail_the_hook(make_project, change, expected):
+    old, new = change
+    # Without `labels`, `lookups` is imported once in every rendering; each case adds one change to that.
+    once = INCREMENTAL.replace("labels as (select id, label from {{ ref('lookups') }})\n", "").replace(
+        "kinds as (select id, kind from {{ ref('lookups') }}),", "kinds as (select id, kind from {{ ref('lookups') }})"
+    )
+    assert old in once
+    root = make_project({"models/m.sql": once.replace(old, new)})
+
+    assert [entry[1:] for entry in _summary(_scan(root))] == expected
+
+
+def test_the_cli_fails_the_hook_on_an_import_repeated_in_every_jinja_alternative(make_project):
+    root = make_project({"models/incremental.sql": INCREMENTAL})
+
+    result = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--fail-on", "finding")
+
+    assert result.exit_code == 2
+    assert result.output == (
+        "models/incremental.sql:8: CTEs kinds, labels import ref('lookups') however the model's Jinja if/else "
+        "branches render; dbt-refmerge cannot rewrite a model that defines a CTE in alternative branches, so "
+        "merge them by hand\n"
+    )
 
 
 # ---------------------------------------------------------------- fallback precision
@@ -815,7 +922,7 @@ def test_every_lead_names_a_line_and_the_relation_involved(make_project):
 
     findings = _scan(root)
 
-    assert {f.reason_codes[0] for f in findings} == {
+    assert {code for f in findings for code in f.reason_codes} == {
         ReasonCode.JINJA_BRANCH_CTE,
         ReasonCode.UNSUPPORTED_IMPORT_SHAPE,
         ReasonCode.NEEDS_COMPILED_ANALYSIS,

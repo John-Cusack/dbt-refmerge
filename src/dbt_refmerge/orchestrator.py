@@ -53,12 +53,14 @@ from dbt_refmerge.semantics import (
     semantic_fingerprint,
 )
 from dbt_refmerge.source import (
+    ParsedSourceModel,
     classify_shared_relations,
     cte_relation,
     decode_source,
     describe_call,
     has_unsupported_duplicate_candidates,
     is_query_model,
+    jinja_alternatives,
     mask_jinja,
     parse_source_model,
     source_sha256,
@@ -210,6 +212,32 @@ def _resolve_upstream(manifest: ManifestView | None, model_uid: str, call: RefCa
         return ""
 
 
+def _imported_twice(model: ParsedSourceModel) -> dict[str, tuple[RefCall, tuple[SourceCTE, ...], bool]]:
+    """Every relation the model imports two or more times, by its call as written: the call, the imports, and
+    whether one of them is written in a shape that can't be merged."""
+    groups = classify_shared_relations(model)
+    found: dict[str, tuple[RefCall, tuple[SourceCTE, ...], bool]] = {}
+    for imports, unsupported in [*((g, True) for g in groups.unsupported), *((g, False) for g in groups.duplicates)]:
+        call = cte_relation(model, imports[0])
+        assert call is not None  # every grouped CTE reads one literal relation
+        found.setdefault(describe_call(call), (call, imports, unsupported))
+    return found
+
+
+def _imported_twice_in_each_alternative(
+    source: bytes, fold_unquoted: FoldRule, dialect: str | None
+) -> list[dict[str, tuple[RefCall, tuple[SourceCTE, ...], bool]]] | None:
+    """``_imported_twice`` for each rendering of the model's Jinja if/else branches, or None when there are no
+    alternatives to read or one of them can't be parsed either."""
+    found = []
+    for alternative in jinja_alternatives(source):
+        try:
+            found.append(_imported_twice(parse_source_model(alternative, fold_unquoted=fold_unquoted, dialect=dialect)))
+        except RefmergeError:
+            return None
+    return found or None
+
+
 def detect_source_duplicates(
     source: bytes,
     manifest: ManifestView | None,
@@ -222,14 +250,18 @@ def detect_source_duplicates(
 
     In order of precedence: imports of one relation that can't be merged as written
     (``UNSUPPORTED_IMPORT_SHAPE``), duplicate imports (``NEEDS_COMPILED_ANALYSIS``), then, as information
-    only, transformation CTEs reading a relation another CTE reads (``TRANSFORM_SHARES_UPSTREAM``). A
-    model the parser refuses is an informational lead when two literal calls in it may name one relation.
+    only, transformation CTEs reading a relation another CTE reads (``TRANSFORM_SHARES_UPSTREAM``).
+
+    A model that defines a CTE in alternative Jinja if/else branches (``JINJA_BRANCH_CTE``) is read once per
+    combination of branches. A relation imported twice in every combination is a finding that carries both
+    codes; one imported twice in none gives no lead. Any other model the parser refuses is an informational
+    lead when two literal calls in it may name one relation.
     """
 
     def lead(
         call: RefCall,
         cte_names: tuple[str, ...],
-        code: ReasonCode,
+        codes: tuple[ReasonCode, ...],
         line_byte: int,
         severity: FindingSeverity = FindingSeverity.FINDING,
         detail: str = "",
@@ -240,27 +272,57 @@ def detect_source_duplicates(
             upstream_unique_id=_resolve_upstream(manifest, model_uid, call),
             cte_names=cte_names,
             status=FindingStatus.NEEDS_COMPILED_ANALYSIS,
-            reason_codes=(code,),
+            reason_codes=codes,
             line=_line_of(source, line_byte),
             severity=severity,
             relation=describe_call(call),
             detail=detail,
         )
 
+    def names(ctes: Iterable[SourceCTE]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(cte.identifier.source_text for cte in ctes))
+
     try:
         model = parse_source_model(source, fold_unquoted=fold_unquoted, dialect=dialect)
     except RefmergeError as exc:
+        per_alternative = (
+            _imported_twice_in_each_alternative(source, fold_unquoted, dialect)
+            if exc.reason_code is ReasonCode.JINJA_BRANCH_CTE
+            else None
+        )
+        if per_alternative is not None:
+            if not any(per_alternative):
+                return None  # every rendering was read, and none imports a relation twice
+            in_every = set(per_alternative[0]).intersection(*per_alternative[1:])
+            if in_every:
+                relation = min(
+                    in_every, key=lambda r: min(found[r][1][0].cte_span.start_byte for found in per_alternative)
+                )
+                found_here = [found[relation] for found in per_alternative]
+                call = found_here[0][0]
+                branch_imports = sorted(
+                    (cte for _c, ctes, _u in found_here for cte in ctes), key=lambda c: c.cte_span.start_byte
+                )
+                code = (
+                    ReasonCode.UNSUPPORTED_IMPORT_SHAPE
+                    if any(unsupported for _c, _i, unsupported in found_here)
+                    else ReasonCode.NEEDS_COMPILED_ANALYSIS
+                )
+                return lead(
+                    call,
+                    names(branch_imports),
+                    (code, ReasonCode.JINJA_BRANCH_CTE),
+                    branch_imports[0].cte_span.start_byte,
+                    detail=exc.message,
+                )
         # The parser can't tell an import from any other use of a relation, so a model it cannot read is
         # only information, and only worth giving when it may name one relation in two literal calls.
         duplicate_calls = _first_duplicate_calls(_literal_calls(source))
         if duplicate_calls is None:
             return None
         first_call = duplicate_calls[0]
-        return lead(first_call, (), exc.reason_code, first_call.span.start_byte, FindingSeverity.INFO, exc.message)
+        return lead(first_call, (), (exc.reason_code,), first_call.span.start_byte, FindingSeverity.INFO, exc.message)
     groups = classify_shared_relations(model)
-
-    def names(ctes: tuple[SourceCTE, ...]) -> tuple[str, ...]:
-        return tuple(cte.identifier.source_text for cte in ctes)
 
     def relation_of(ctes: tuple[SourceCTE, ...]) -> RefCall:
         call = cte_relation(model, ctes[0])
@@ -270,19 +332,19 @@ def detect_source_duplicates(
     if groups.unsupported:
         imports = groups.unsupported[0]
         return lead(
-            relation_of(imports), names(imports), ReasonCode.UNSUPPORTED_IMPORT_SHAPE, imports[0].cte_span.start_byte
+            relation_of(imports), names(imports), (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,), imports[0].cte_span.start_byte
         )
     if groups.duplicates:
         imports = groups.duplicates[0]
         return lead(
-            relation_of(imports), names(imports), ReasonCode.NEEDS_COMPILED_ANALYSIS, imports[0].cte_span.start_byte
+            relation_of(imports), names(imports), (ReasonCode.NEEDS_COMPILED_ANALYSIS,), imports[0].cte_span.start_byte
         )
     if groups.transforms:
         group, transforms = groups.transforms[0]
         return lead(
             relation_of(group),
             names(group),
-            ReasonCode.TRANSFORM_SHARES_UPSTREAM,
+            (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
             transforms[0].cte_span.start_byte,
             FindingSeverity.INFO,
         )

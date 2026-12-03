@@ -10,6 +10,10 @@ New reason codes (`scan` findings):
   relation stay a finding.
 - `JINJA_BRANCH_CTE`: a CTE defined in both branches of a Jinja `{% if %}`/`{% else %}` (or `elif`) is no
   longer reported as a duplicate CTE name. It is also the `check` refusal code for such models.
+  `scan` reads such a model once per rendering of its `if`/`elif`/`else` branches (up to 16), so the common
+  incremental idiom is still checked for duplicate imports: a relation imported twice in every rendering is a
+  failing lead with reason codes `NEEDS_COMPILED_ANALYSIS` (or `UNSUPPORTED_IMPORT_SHAPE`) and
+  `JINJA_BRANCH_CTE`, to merge by hand; a model whose renderings import nothing twice has no lead.
 
 New `info` severity:
 - Scan leads now have a severity, `finding` or `info`. `--fail-on finding` (the pre-commit default) exits 2

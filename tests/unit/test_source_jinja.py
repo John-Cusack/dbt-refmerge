@@ -1,10 +1,12 @@
 """Jinja masking + offsets."""
 
+import re
+
 import pytest
 
 from dbt_refmerge.domain import ReasonCode, RefCall, SourceSpan
 from dbt_refmerge.errors import SourceParseError
-from dbt_refmerge.source import decode_source, mask_jinja, parse_source_model
+from dbt_refmerge.source import decode_source, jinja_alternatives, mask_jinja, parse_source_model
 
 
 def _calls(src: str) -> list[RefCall]:
@@ -290,3 +292,77 @@ def test_falsy_versions_are_unversioned_like_dbt(call, version):
 def test_boolean_versions_are_dynamic(call):
     # True == 1 would group ref('m', version=true) with ref('m', version=1).
     assert _calls(call) == []
+
+
+# ---------------------------------------------------------------- Jinja alternatives (scan only)
+
+
+def _kept(alternative: bytes) -> list[str]:
+    """The words left in one rendering, outside Jinja tags."""
+    return re.sub(r"\{%.*?%\}", " ", alternative.decode()).split()
+
+
+@pytest.mark.parametrize(
+    ("source", "renderings"),
+    [
+        ("{% if a %}x{% else %}y{% endif %} z", [["x", "z"], ["y", "z"]]),
+        ("{% if a %}x{% elif b %}y{% else %}w{% endif %}", [["x"], ["y"], ["w"]]),
+        ("{% if a %}x{% elif b %}y{% endif %}", [["x"], ["y"]]),
+        # Nested blocks vary only inside the branch that renders them.
+        ("{% if a %}{% if b %}x{% else %}y{% endif %}{% else %}w{% endif %}", [["x"], ["y"], ["w"]]),
+        (
+            "{% if a %}x{% else %}y{% endif %}{% if b %}v{% else %}w{% endif %}",
+            [["x", "v"], ["x", "w"], ["y", "v"], ["y", "w"]],
+        ),
+        # An if without an else, and a loop with or without one, have no alternatives of their own.
+        ("{% for i in xs %}{% if a %}x{% else %}y{% endif %}{% else %}w{% endfor %}", [["x", "w"], ["y", "w"]]),
+        ("{% if a %}v{% endif %}{% if b %}x{% else %}y{% endif %}", [["v", "x"], ["v", "y"]]),
+    ],
+    ids=["if-else", "if-elif-else", "if-elif", "nested", "two-blocks", "inside-a-loop", "beside-an-if"],
+)
+def test_jinja_alternatives_render_each_combination_of_branches(source, renderings):
+    assert [_kept(alternative) for alternative in jinja_alternatives(source.encode())] == renderings
+
+
+def test_jinja_alternatives_keep_every_offset_and_line_break():
+    source = "with\n{% if a %}\nbase as (select 'é' from t),\n{% else %}\nbase as (select 1),\n{% endif %}\nselect 1\n"
+    first, second = jinja_alternatives(source.encode())
+
+    assert len(first) == len(second) == len(source.encode())
+    assert first.count(b"\n") == second.count(b"\n") == source.count("\n")
+    assert first.decode().splitlines()[2] == "base as (select 'é' from t),"
+    assert second.decode().splitlines()[2].strip() == ""
+    assert second.decode().splitlines()[4] == "base as (select 1),"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "select 1",
+        "{% if a %}x{% endif %}{% for i in xs %}y{% else %}z{% endfor %}",
+        "{% elif b %}{% if a %}x{% else %}y{% endif %}",
+        "{% else %}{% if a %}x{% else %}y{% endif %}",
+        "{% for i in xs %}{% elif b %}{% endfor %}{% if a %}x{% else %}y{% endif %}",
+        "{% if a %}x{% else %}y{% endfor %}",
+        "{% endif %}{% if a %}x{% else %}y{% endif %}",
+        "{% if a %}x{% else %}y",
+        "{% if a %}x{% else %}y{% endif %} {{ unterminated",
+        "{% if a %}x{% else %}y{% endif %}" * 5,
+        "{% if a %}" + "{% if b %}x{% else %}y{% endif %}" * 5 + "{% else %}z{% endif %}",
+    ],
+    ids=[
+        "no-jinja",
+        "no-alternatives",
+        "stray-elif",
+        "stray-else",
+        "elif-in-a-loop",
+        "mismatched-end",
+        "stray-endif",
+        "unclosed",
+        "unmaskable",
+        "too-many",
+        "too-many-nested",
+    ],
+)
+def test_jinja_alternatives_are_none_unless_the_branches_are_clear_and_few(source):
+    assert jinja_alternatives(source.encode()) == ()

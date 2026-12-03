@@ -561,6 +561,92 @@ def _in_alternative_branches(masked: MaskedSource, first_byte: int, second_byte:
     return any(block in second and second[block] != branch for block, branch in first.items())
 
 
+@dataclass(frozen=True)
+class _Branch:
+    start_byte: int  # the branch's content, between its opening tag and the next tag of its block
+    end_byte: int
+    blocks: tuple[_Block, ...]  # blocks nested in this branch
+
+
+@dataclass(frozen=True)
+class _Block:
+    branches: tuple[_Branch, ...]  # one per if/elif/else; a loop, or an if without alternatives, has one
+
+
+def _jinja_blocks(masked: MaskedSource) -> tuple[_Block, ...] | None:
+    """The source's top-level Jinja ``if`` and ``for`` blocks with their branches, or None when tags don't nest.
+
+    A loop's ``else`` stays part of the loop's one branch: it is not an alternative to the loop body.
+    """
+    root: list[_Block] = []
+    # (kind, finished branches, current branch's start byte, current branch's nested blocks), innermost last
+    stack: list[tuple[bytes, list[_Branch], int, list[_Block]]] = []
+    for jinja in masked.jinja_spans:
+        tag = _BRANCH_TAG.match(jinja.text) if jinja.kind == "statement" else None
+        keyword = tag.group(1) if tag else b""
+        if keyword in (b"if", b"for"):
+            stack.append((keyword, [], jinja.span.end_byte, []))
+        elif keyword in (b"elif", b"else"):
+            if not stack or (keyword == b"elif" and stack[-1][0] != b"if"):
+                return None
+            kind, branches, start, nested = stack[-1]
+            if kind == b"if":
+                branches.append(_Branch(start, jinja.span.start_byte, tuple(nested)))
+                stack[-1] = (kind, branches, jinja.span.end_byte, [])
+        elif keyword in (b"endif", b"endfor"):
+            if not stack or stack[-1][0] != keyword[3:]:
+                return None
+            _kind, branches, start, nested = stack.pop()
+            block = _Block((*branches, _Branch(start, jinja.span.start_byte, tuple(nested))))
+            (stack[-1][3] if stack else root).append(block)
+    return None if stack else tuple(root)
+
+
+def _blanked_ranges(blocks: tuple[_Block, ...], limit: int) -> list[list[tuple[int, int]]] | None:
+    """For each way to pick one branch of every block (and of the blocks nested in the picked branches), the
+    byte ranges of the branches not picked. None past ``limit`` ways."""
+    ways: list[list[tuple[int, int]]] = [[]]
+    for block in blocks:
+        options: list[list[tuple[int, int]]] = []
+        for picked in block.branches:
+            others = [(b.start_byte, b.end_byte) for b in block.branches if b is not picked]
+            nested = _blanked_ranges(picked.blocks, limit)
+            if nested is None:
+                return None
+            options.extend(others + ranges for ranges in nested)
+        ways = [way + option for way in ways for option in options]
+        if len(ways) > limit:
+            return None
+    return ways
+
+
+_NOT_A_LINE_BREAK = re.compile(rb"[^\r\n]")
+
+
+def jinja_alternatives(data: bytes, limit: int = 16) -> tuple[bytes, ...]:
+    """The source as each combination of Jinja ``if``/``elif``/``else`` branches would render it.
+
+    Every other branch's content is blanked byte for byte, keeping line breaks, so offsets and line numbers
+    are those of ``data``. Returns nothing when the source has no alternative branches, its tags don't nest,
+    or it has more than ``limit`` combinations. Only ``scan`` reads these: a rewrite must keep every branch.
+    """
+    try:
+        masked = mask_jinja(decode_source(data), reject_sentinel_names=False)
+    except SourceParseError:
+        return ()
+    blocks = _jinja_blocks(masked)
+    ways = _blanked_ranges(blocks, limit) if blocks is not None else None
+    if ways is None or len(ways) < 2:
+        return ()
+    alternatives: list[bytes] = []
+    for ranges in ways:
+        rendered = bytearray(data)
+        for start, end in ranges:
+            rendered[start:end] = _NOT_A_LINE_BREAK.sub(b" ", data[start:end])
+        alternatives.append(bytes(rendered))
+    return tuple(alternatives)
+
+
 # Clauses that can follow a WHERE predicate in some supported dialect. A predicate has no end
 # marker, so these words (any depth) end it. Two-word entries match only as a pair, which keeps
 # columns named `start`, `sort` or `cluster` usable in a predicate.

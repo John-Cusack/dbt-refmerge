@@ -285,26 +285,43 @@ _FINAL = (
             # Two imports and an aggregate of one relation: scan names the imports, and check merges them
             # without touching the aggregate, which reads the relation itself.
             _IMPORT_A + _TRANSFORM + _IMPORT_C + _FINAL,
-            (ReasonCode.NEEDS_COMPILED_ANALYSIS, ("a", "c")),
+            ((ReasonCode.NEEDS_COMPILED_ANALYSIS,), ("a", "c")),
             VerificationStatus.SNAPSHOT_EQUIVALENT,
             (ReasonCode.OK,),
         ),
         (
             # One import and an aggregate: nothing to merge, in either command.
             _IMPORT_A + _TRANSFORM + _FINAL.replace("c.amount, ", "").replace(" join c on a.id = c.id", ""),
-            (ReasonCode.TRANSFORM_SHARES_UPSTREAM, ("a", "agg")),
+            ((ReasonCode.TRANSFORM_SHARES_UPSTREAM,), ("a", "agg")),
             VerificationStatus.NOT_RUN,
             (ReasonCode.NO_DUPLICATE_IMPORT,),
         ),
         (
             # Imports written in a shape dbt-refmerge can't merge stay refused, in both commands.
             _IMPORT_A.replace("select id,", "select id::int as id,") + _TRANSFORM + _IMPORT_C + _FINAL,
-            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE, ("a", "c")),
+            ((ReasonCode.UNSUPPORTED_IMPORT_SHAPE,), ("a", "c")),
             VerificationStatus.UNVERIFIABLE,
             (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
         ),
+        (
+            # Imports repeated in every rendering of a Jinja if/else: scan says to merge them by hand, because
+            # check (and so fix) never rewrites a model with a CTE defined in alternative branches.
+            "with\n{% if var('recent', false) %}\nbase as (select id from {{ ref('stg_orders') }} where id > 0),\n"
+            "{% else %}\nbase as (select id from {{ ref('stg_orders') }}),\n{% endif %}\n"
+            + _IMPORT_A.removeprefix("with ")
+            + _IMPORT_C
+            + _FINAL.replace("join agg on agg.id = a.id", "join base on base.id = a.id").replace(", agg.n", ""),
+            ((ReasonCode.NEEDS_COMPILED_ANALYSIS, ReasonCode.JINJA_BRANCH_CTE), ("base", "a", "c")),
+            VerificationStatus.UNVERIFIABLE,
+            (ReasonCode.JINJA_BRANCH_CTE,),
+        ),
     ],
-    ids=["two-imports-and-a-transform", "one-import-and-a-transform", "unsupported-imports-and-a-transform"],
+    ids=[
+        "two-imports-and-a-transform",
+        "one-import-and-a-transform",
+        "unsupported-imports-and-a-transform",
+        "imports-beside-jinja-branches",
+    ],
 )
 def test_check_agrees_with_the_scan_lead(make_project, fake_dbt, tmp_path, model, scan_lead, status, codes):
     root = make_project({"models/stg_orders.sql": STG, "models/m.sql": model})
@@ -313,6 +330,6 @@ def test_check_agrees_with_the_scan_lead(make_project, fake_dbt, tmp_path, model
     (lead,) = [f for f in RefmergeService().scan(ScanRequest(config=config)).findings if f.source_path.name == "m.sql"]
     report = RefmergeService().check(CheckRequest(config=config))
 
-    assert (lead.reason_codes[0], lead.cte_names) == scan_lead
+    assert (lead.reason_codes, lead.cte_names) == scan_lead
     receipt = _results(report)["model.p.m"].receipt
     assert (receipt.status, receipt.reason_codes) == (status, codes)

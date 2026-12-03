@@ -198,6 +198,11 @@ def finding_message(finding: Finding) -> str:
         return f"CTEs {ctes} can select only needed columns; verification is available on PostgreSQL only"
     if ReasonCode.TRANSFORM_SHARES_UPSTREAM in finding.reason_codes:
         return f"CTEs {ctes} all read {target}, but not all as plain imports; nothing to merge"
+    if ReasonCode.JINJA_BRANCH_CTE in finding.reason_codes and finding.cte_names:
+        return (
+            f"CTEs {ctes} import {target} however the model's Jinja if/else branches render; dbt-refmerge "
+            "cannot rewrite a model that defines a CTE in alternative branches, so merge them by hand"
+        )
     if ReasonCode.UNSUPPORTED_IMPORT_SHAPE in finding.reason_codes and finding.cte_names:
         return f"CTEs {ctes} import {target} in a shape dbt-refmerge cannot merge; merge them by hand"
     if finding.cte_names:
