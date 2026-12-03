@@ -1,3 +1,46 @@
+# Unreleased
+The next release will be 0.4.0. The `scan` JSON stays at `schema_version` "1": every change to it adds fields.
+
+New reason codes (`scan` findings):
+- `TRANSFORM_SHARES_UPSTREAM` (information): a CTE transforms a relation that another CTE imports (it
+  selects `distinct` or `top n`, calls an aggregate or window, or has a join, second relation, `group by`,
+  `having`, `qualify`, set operation or row limit). That is not a duplicate import, so these CTEs no longer
+  produce an `UNSUPPORTED_IMPORT_SHAPE` finding; the lead names every CTE that reads the relation. A filtered,
+  aliased or cast import, including one filtered by a subquery, is still an import, and two imports of one
+  relation stay a finding.
+- `JINJA_BRANCH_CTE`: a CTE defined in both branches of a Jinja `{% if %}`/`{% else %}` (or `elif`) is no
+  longer reported as a duplicate CTE name. It is also the `check` refusal code for such models.
+
+New `info` severity:
+- Scan leads now have a severity, `finding` or `info`. `--fail-on finding` (the pre-commit default) exits 2
+  only for `finding` leads; `info` leads never fail it.
+- `info` leads print as `path:line: info: ...` in text output and as `::notice` instead of `::warning` in
+  `--format github`. The GitHub Action's `findings` output counts warnings only.
+- `TRANSFORM_SHARES_UPSTREAM` leads are `info`, and so is a model `scan` can't parse that names one relation in
+  two literal calls (it keeps the parser's reason code, such as `UNSUPPORTED_IMPORT_SHAPE` or
+  `JINJA_BRANCH_CTE`). Duplicate imports, unmergeable duplicate imports and column pruning stay `finding`.
+
+New JSON fields (`scan --json`):
+- `findings[].severity`: `finding` or `info`.
+- `findings[].relation`: the `ref()` or `source()` call involved, as it reads in source, e.g. `ref('orders')`.
+- `findings[].detail`: the parser's message when a model couldn't be parsed, otherwise `""`.
+- `summary.info`: how many leads have severity `info`. `summary.findings` still counts every lead.
+
+Other changes:
+- `scan` skips models whose SQL doesn't start like a query, such as Snowflake semantic views, whose
+  `TABLES(...)` DDL used to be read as a CTE list. Models whose query starts after a Jinja macro call, a
+  `{% set %}` block, a macro or call block, comments or an `{% if %}` are still read.
+- Strings and comments are lexed with each warehouse's own rules in `scan`, `check` and `fix`: backslash
+  escapes on Snowflake, BigQuery, Databricks, Spark, Redshift and ClickHouse; `//` comments on Snowflake; `#`
+  comments on BigQuery and ClickHouse; `$$` strings on Snowflake and `$tag$` strings on PostgreSQL-family
+  adapters. PostgreSQL standard strings and Athena keep a backslash literal. Parens inside strings and
+  comments no longer cause `unbalanced CTE parens` or hide a CTE.
+- `UNSUPPORTED_IMPORT_SHAPE` scan findings name the imports involved instead of an empty `cte_names`.
+- A model's duplicate-import lead is no longer replaced by its column-pruning lead; both are reported.
+- Type annotations in `pruning.py` work with newer sqlglot releases, whose `Column.parts` type made `mypy`
+  fail on `main` too.
+- The README documents the Python 3.11 requirement and a `uv` install for older system Pythons.
+
 # 0.3.0 (2026-09-17)
 - `scan`, `check` and `fix` narrow direct `ref()`/`source()` import wildcards and remove unused plain
   import columns when the final query names its outputs. Requirements include joins, filters,

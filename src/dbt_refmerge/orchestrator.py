@@ -16,6 +16,7 @@ from typing import Any
 from dbt_refmerge.adapters import AdapterSpec, FoldRule, canonical_adapter_name, resolve_adapter
 from dbt_refmerge.analyze import (
     Finding,
+    FindingSeverity,
     FindingStatus,
     QualifiedDuplicateGroup,
     group_imports,
@@ -29,6 +30,7 @@ from dbt_refmerge.domain import (
     ReasonCode,
     RefCall,
     RewritePlan,
+    SourceCTE,
     VerificationReceipt,
     VerificationStatus,
     is_fixable,
@@ -50,7 +52,17 @@ from dbt_refmerge.semantics import (
     parse_model,
     semantic_fingerprint,
 )
-from dbt_refmerge.source import decode_source, mask_jinja, parse_source_model, source_sha256
+from dbt_refmerge.source import (
+    cte_relation,
+    decode_source,
+    describe_call,
+    is_query_model,
+    is_transform_cte,
+    mask_jinja,
+    parse_source_model,
+    shared_relation_groups,
+    source_sha256,
+)
 from dbt_refmerge.verification.runner import VerificationRequest, VerifyRunner, cleanup_run, verify_postgres_batch
 from dbt_refmerge.workspace import RunWorkspace
 
@@ -185,73 +197,106 @@ def _may_import_twice(source: bytes) -> bool:
     return _first_duplicate_calls(_literal_calls(source)) is not None
 
 
+def _resolve_upstream(manifest: ManifestView | None, model_uid: str, call: RefCall) -> str:
+    """The manifest's unique id for a literal call, or "" when there is no manifest or it can't resolve one."""
+    owner = manifest.nodes.get(model_uid) if manifest is not None else None
+    if manifest is None or owner is None:
+        return ""
+    from dbt_refmerge.artifacts import resolve_literal_ref
+
+    try:
+        return resolve_literal_ref(manifest, owner, call.kind, call.package, call.name, call.source_name)
+    except RefmergeError:
+        return ""
+
+
 def detect_source_duplicates(
     source: bytes,
     manifest: ManifestView | None,
     model_uid: str,
     source_path: Path,
     fold_unquoted: FoldRule = "lower",
+    dialect: str | None = None,
 ) -> Finding | None:
-    def unsupported(calls: list[RefCall]) -> Finding:
+    """The scan lead for CTEs that read one relation, or None.
+
+    In order of precedence: imports of one relation that can't be merged as written
+    (``UNSUPPORTED_IMPORT_SHAPE``), duplicate imports (``NEEDS_COMPILED_ANALYSIS``), then, as information
+    only, transformation CTEs reading a relation another CTE reads (``TRANSFORM_SHARES_UPSTREAM``). A
+    model the parser refuses is an informational lead when two literal calls in it may name one relation.
+    """
+
+    def lead(
+        call: RefCall,
+        cte_names: tuple[str, ...],
+        code: ReasonCode,
+        line_byte: int,
+        severity: FindingSeverity = FindingSeverity.FINDING,
+        detail: str = "",
+    ) -> Finding:
         return Finding(
             model_unique_id=model_uid,
             source_path=source_path,
-            upstream_unique_id="",
-            cte_names=(),
+            upstream_unique_id=_resolve_upstream(manifest, model_uid, call),
+            cte_names=cte_names,
             status=FindingStatus.NEEDS_COMPILED_ANALYSIS,
-            reason_codes=(ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
-            line=_line_of(source, calls[0].span.start_byte),
+            reason_codes=(code,),
+            line=_line_of(source, line_byte),
+            severity=severity,
+            relation=describe_call(call),
+            detail=detail,
         )
 
     try:
-        model = parse_source_model(source, fold_unquoted=fold_unquoted)
-    except RefmergeError:
-        # A model the CTE parser cannot read is a lead only if it may name one relation in two literal calls.
+        model = parse_source_model(source, fold_unquoted=fold_unquoted, dialect=dialect)
+    except RefmergeError as exc:
+        # The parser can't tell an import from any other use of a relation, so a model it cannot read is
+        # only information, and only worth giving when it may name one relation in two literal calls.
         duplicate_calls = _first_duplicate_calls(_literal_calls(source))
-        return unsupported(duplicate_calls) if duplicate_calls else None
-    from dbt_refmerge.source import has_unsupported_duplicate_candidates
+        if duplicate_calls is None:
+            return None
+        first_call = duplicate_calls[0]
+        return lead(first_call, (), exc.reason_code, first_call.span.start_byte, FindingSeverity.INFO, exc.message)
+    unsupported: list[tuple[SourceCTE, ...]] = []
+    duplicates: list[tuple[SourceCTE, ...]] = []
+    shared: list[tuple[tuple[SourceCTE, ...], tuple[SourceCTE, ...]]] = []
+    for group in shared_relation_groups(model):
+        imports = tuple(cte for cte in group if not is_transform_cte(model, cte))
+        if len(imports) < 2:
+            shared.append((group, tuple(cte for cte in group if cte not in imports)))
+        elif all(cte.ref_call is not None for cte in imports):
+            duplicates.append(imports)
+        else:
+            unsupported.append(imports)
 
-    if has_unsupported_duplicate_candidates(model):
-        duplicate_calls = _first_duplicate_calls(model.masked.ref_calls.values())
-        assert duplicate_calls is not None  # two CTEs import one relation, so two literal calls name it
-        return unsupported(duplicate_calls)
-    import_ctes = [c for c in model.ctes if c.ref_call is not None]
-    if len(import_ctes) < 2:
-        return None
-    # group by (kind, package, name, source_name, version) literal identity as static proxy
-    from collections import defaultdict
+    def names(ctes: tuple[SourceCTE, ...]) -> tuple[str, ...]:
+        return tuple(cte.identifier.source_text for cte in ctes)
 
-    grouped: dict[tuple[Any, ...], list[Any]] = defaultdict(list)
-    for c in import_ctes:
-        rc = c.ref_call
-        assert rc is not None
-        grouped[(rc.kind, rc.package, rc.name, rc.source_name, rc.version)].append(c)
-    dup = [v for v in grouped.values() if len(v) >= 2]
-    if not dup:
-        return None
-    # report first group only in scan (compiled analysis refines)
-    first = sorted(dup, key=lambda g: min(c.ordinal for c in g))[0]
-    upstream = ""
-    if manifest is not None:
-        owner = manifest.nodes.get(model_uid)
-        if owner is not None:
-            from dbt_refmerge.artifacts import resolve_literal_ref
+    def relation_of(ctes: tuple[SourceCTE, ...]) -> RefCall:
+        call = cte_relation(model, ctes[0])
+        assert call is not None  # every grouped CTE reads one literal relation
+        return call
 
-            try:
-                rc0 = first[0].ref_call
-                assert rc0 is not None
-                upstream = resolve_literal_ref(manifest, owner, rc0.kind, rc0.package, rc0.name, rc0.source_name)
-            except RefmergeError:
-                upstream = ""
-    return Finding(
-        model_unique_id=model_uid,
-        source_path=source_path,
-        upstream_unique_id=upstream,
-        cte_names=tuple(c.identifier.source_text for c in sorted(first, key=lambda c: c.ordinal)),
-        status=FindingStatus.NEEDS_COMPILED_ANALYSIS,
-        reason_codes=(ReasonCode.NEEDS_COMPILED_ANALYSIS,),
-        line=_line_of(source, min(c.cte_span.start_byte for c in first)),
-    )
+    if unsupported:
+        imports = unsupported[0]
+        return lead(
+            relation_of(imports), names(imports), ReasonCode.UNSUPPORTED_IMPORT_SHAPE, imports[0].cte_span.start_byte
+        )
+    if duplicates:
+        imports = duplicates[0]
+        return lead(
+            relation_of(imports), names(imports), ReasonCode.NEEDS_COMPILED_ANALYSIS, imports[0].cte_span.start_byte
+        )
+    if shared:
+        group, transforms = shared[0]
+        return lead(
+            relation_of(group),
+            names(group),
+            ReasonCode.TRANSFORM_SHARES_UPSTREAM,
+            transforms[0].cte_span.start_byte,
+            FindingSeverity.INFO,
+        )
+    return None
 
 
 class RefmergeService:
@@ -289,34 +334,39 @@ class RefmergeService:
             for node in (_project_models(manifest) if manifest is not None else [])
         }
         findings: list[Finding] = []
+        dialect = spec.sqlglot_dialect
         for path in sorted(files):
             data = path.read_bytes()
+            try:
+                parsed_source = parse_source_model(data, fold_unquoted=spec.fold_unquoted, dialect=dialect)
+            except RefmergeError:
+                parsed_source = None
+                if not is_query_model(data, dialect):
+                    continue  # e.g. a semantic view: DDL, not a query, so there are no imports to read
             rel = path.relative_to(project_dir).as_posix()
             uid = nodes_by_path.get(rel, f"model.{path.stem}")
-            finding = detect_source_duplicates(data, manifest, uid, path, spec.fold_unquoted)
-            try:
-                parsed_source = parse_source_model(data, fold_unquoted=spec.fold_unquoted)
-                prunings = plan_pruning(parsed_source, spec.sqlglot_dialect)
-            except RefmergeError:
-                prunings = ()
-            if prunings:
-                pruned_names = {pruning.cte_identity for pruning in prunings}
-                finding = Finding(
-                    model_unique_id=uid,
-                    source_path=path,
-                    upstream_unique_id="",
-                    cte_names=tuple(
-                        cte.identifier.source_text
-                        for cte in parsed_source.ctes
-                        if cte.identifier.identity.value in pruned_names
-                    ),
-                    status=FindingStatus.NEEDS_COMPILED_ANALYSIS,
-                    reason_codes=(ReasonCode.UNUSED_IMPORT_COLUMNS,),
-                    line=_line_of(data, prunings[0].edit.span.start_byte),
-                )
+            finding = detect_source_duplicates(data, manifest, uid, path, spec.fold_unquoted, dialect)
             if finding is not None:
                 findings.append(finding)
-        findings.sort(key=lambda f: (str(f.source_path), f.model_unique_id, f.upstream_unique_id))
+            prunings = plan_pruning(parsed_source, dialect) if parsed_source is not None else ()
+            if prunings and parsed_source is not None:
+                pruned_names = {pruning.cte_identity for pruning in prunings}
+                pruned = [cte for cte in parsed_source.ctes if cte.identifier.identity.value in pruned_names]
+                call = cte_relation(parsed_source, pruned[0])
+                findings.append(
+                    Finding(
+                        model_unique_id=uid,
+                        source_path=path,
+                        upstream_unique_id="",
+                        cte_names=tuple(cte.identifier.source_text for cte in pruned),
+                        status=FindingStatus.NEEDS_COMPILED_ANALYSIS,
+                        reason_codes=(ReasonCode.UNUSED_IMPORT_COLUMNS,),
+                        line=_line_of(data, prunings[0].edit.span.start_byte),
+                        relation=describe_call(call) if call is not None else "",
+                    )
+                )
+        # Stable: a model's duplicate-import lead stays ahead of its column-pruning lead.
+        findings.sort(key=lambda f: (str(f.source_path), f.model_unique_id))
         return ScanReport(findings=tuple(findings))
 
     # -- check --
@@ -462,14 +512,14 @@ class RefmergeService:
         if raw is None:
             return refuse((ReasonCode.SOURCE_MAPPING_AMBIGUOUS,), Path(node.original_file_path))
         try:
-            parsed_src = _parse_src(raw, fold_unquoted=spec.fold_unquoted)
+            parsed_src = _parse_src(raw, fold_unquoted=spec.fold_unquoted, dialect=spec.sqlglot_dialect)
         except RefmergeError as exc:
             # One model the source frontend refuses must not abort the rest of the run.
             return refuse((exc.reason_code,), src_path)
         prunings = plan_pruning(parsed_src, spec.sqlglot_dialect)
         analysis_source = apply_edits(raw, tuple(pruning.edit for pruning in prunings))
         if prunings:
-            parsed_src = _parse_src(analysis_source, fold_unquoted=spec.fold_unquoted)
+            parsed_src = _parse_src(analysis_source, fold_unquoted=spec.fold_unquoted, dialect=spec.sqlglot_dialect)
         from dbt_refmerge.source import has_unsupported_duplicate_candidates
 
         if has_unsupported_duplicate_candidates(parsed_src):

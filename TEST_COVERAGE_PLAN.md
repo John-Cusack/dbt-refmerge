@@ -90,7 +90,7 @@ Discrepancies found while implementing:
   - `fix --dry-run` prints the diff.
   - `fix` exits 0 when it applies or when a dry run is fixable, 3 when the proof found a difference, and 4 otherwise.
   - Ctrl-C exits 130, and `--debug` prints the traceback.
-  - Removed `scan --select`/`--compile` and `--allow-compile-introspection`. `scan --fail-on finding` exits 2 when there are leads.
+  - Removed `scan --select`/`--compile` and `--allow-compile-introspection`. `scan --fail-on finding` exits 2 when there is at least one non-informational lead.
   - `check --json` reports the dbt version, the manifest schema and the kept workspace.
 - **Phase 4, orchestrator changes:**
   - `--select` is a dbt selector. Package models are never candidates.

@@ -248,7 +248,7 @@ def test_scan_report_json_shape():
         "schema_version": "1",
         "command": "scan",
         "project_dir": str(Path("proj")),
-        "summary": {"findings": 2},
+        "summary": {"findings": 2, "info": 0},
         "findings": [
             {
                 "model_unique_id": "model.p.orders",
@@ -258,6 +258,9 @@ def test_scan_report_json_shape():
                 "status": "merge_eligible",
                 "reason_codes": ["OK"],
                 "line": 1,
+                "severity": "finding",
+                "relation": "",
+                "detail": "",
             },
             {
                 "model_unique_id": "model.p.items",
@@ -267,13 +270,16 @@ def test_scan_report_json_shape():
                 "status": "not_eligible",
                 "reason_codes": ["DIFFERENT_PREDICATE", "PROJECTION_COLLISION"],
                 "line": 1,
+                "severity": "finding",
+                "relation": "",
+                "detail": "",
             },
         ],
     }
 
 
 def test_scan_report_json_without_findings():
-    assert scan_report_json(ScanReport(findings=()), project_dir=Path("proj"))["summary"] == {"findings": 0}
+    assert scan_report_json(ScanReport(findings=()), project_dir=Path("proj"))["summary"] == {"findings": 0, "info": 0}
 
 
 def test_render_human_check_includes_diff_only_when_present():
@@ -341,7 +347,10 @@ def test_render_github_scan_escapes_properties_and_messages(tmp_path):
         "1",
     )
     assert "UNSUPPORTED_IMPORT_SHAPE" in second.message
-    assert first.properties["title"] == second.properties["title"] != ""
+    assert (first.properties["title"], second.properties["title"]) == (
+        "dbt-refmerge: duplicate import CTEs",
+        "dbt-refmerge: model not analyzed",
+    )
 
 
 def test_render_human_scan_prints_project_relative_locations(tmp_path):

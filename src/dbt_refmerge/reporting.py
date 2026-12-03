@@ -6,7 +6,7 @@ from enum import Enum, IntEnum
 from pathlib import Path
 from typing import Any
 
-from dbt_refmerge.analyze import Finding
+from dbt_refmerge.analyze import Finding, FindingSeverity
 from dbt_refmerge.config import FailOn
 from dbt_refmerge.domain import ReasonCode, VerificationReceipt, VerificationStatus, is_fixable
 from dbt_refmerge.orchestrator import CheckReport, ScanReport
@@ -164,7 +164,10 @@ def scan_report_json(report: ScanReport, *, project_dir: Path) -> dict[str, Any]
         "schema_version": JSON_SCHEMA_VERSION,
         "command": "scan",
         "project_dir": str(project_dir),
-        "summary": {"findings": len(report.findings)},
+        "summary": {
+            "findings": len(report.findings),
+            "info": sum(f.severity is FindingSeverity.INFO for f in report.findings),
+        },
         "findings": [
             {
                 "model_unique_id": f.model_unique_id,
@@ -174,40 +177,59 @@ def scan_report_json(report: ScanReport, *, project_dir: Path) -> dict[str, Any]
                 "status": f.status.value,
                 "reason_codes": [c.value for c in f.reason_codes],
                 "line": f.line,
+                "severity": f.severity.value,
+                "relation": f.relation,
+                "detail": f.detail,
             }
             for f in report.findings
         ],
     }
 
 
+def scan_fails(report: ScanReport, fail_on: FailOn) -> bool:
+    """Whether ``scan`` exits 2: ``--fail-on finding`` and at least one lead of severity ``finding``."""
+    return fail_on is FailOn.FINDING and any(f.severity is FindingSeverity.FINDING for f in report.findings)
+
+
 def finding_message(finding: Finding) -> str:
+    ctes = ", ".join(finding.cte_names)
+    target = finding.upstream_unique_id or finding.relation or "the same relation"
     if ReasonCode.UNUSED_IMPORT_COLUMNS in finding.reason_codes:
-        return (
-            f"CTEs {', '.join(finding.cte_names)} can select only needed columns; "
-            "verification is available on PostgreSQL only"
-        )
+        return f"CTEs {ctes} can select only needed columns; verification is available on PostgreSQL only"
+    if ReasonCode.TRANSFORM_SHARES_UPSTREAM in finding.reason_codes:
+        return f"CTEs {ctes} all read {target}, but not all as plain imports; nothing to merge"
+    if ReasonCode.UNSUPPORTED_IMPORT_SHAPE in finding.reason_codes and finding.cte_names:
+        return f"CTEs {ctes} import {target} in a shape dbt-refmerge cannot merge; merge them by hand"
     if finding.cte_names:
-        target = finding.upstream_unique_id or "the same relation"
-        return f"CTEs {', '.join(finding.cte_names)} import {target}; run dbt-refmerge check to prove a merge"
+        return f"CTEs {ctes} import {target}; run dbt-refmerge check to prove a merge"
     codes = ", ".join(code.value for code in finding.reason_codes)
-    return f"several CTEs import the same relation in a shape dbt-refmerge cannot merge ({codes})"
+    detail = f": {finding.detail}" if finding.detail else ""
+    return f"{target} appears more than once, but dbt-refmerge cannot read this model ({codes}{detail})"
+
+
+def _severity_prefix(finding: Finding) -> str:
+    return "info: " if finding.severity is FindingSeverity.INFO else ""
 
 
 def render_human_scan(report: ScanReport, *, project_dir: Path) -> str:
-    """One ``path:line: message`` lead per line, paths relative to the project."""
+    """One ``path:line: message`` lead per line, paths relative to the project. Informational leads, which
+    ``--fail-on finding`` ignores, read ``path:line: info: message``."""
     return "".join(
-        f"{_display_path(f.source_path, project_dir)}:{f.line}: {finding_message(f)}\n" for f in report.findings
+        f"{_display_path(f.source_path, project_dir)}:{f.line}: {_severity_prefix(f)}{finding_message(f)}\n"
+        for f in report.findings
     )
 
 
 def render_github_scan(report: ScanReport, *, base_dir: Path) -> str:
-    """GitHub Actions workflow commands: one warning annotation per lead, on the first duplicated import.
+    """GitHub Actions workflow commands: one annotation per lead, on its line. Leads are warnings, and
+    informational leads are notices.
 
     GitHub resolves ``file`` against the repository root, so paths are relative to ``base_dir`` (the
     workspace) when the model is inside it.
     """
     return "".join(
-        f"::warning file={_escape_property(_display_path(f.source_path, base_dir))},line={f.line},"
+        f"::{'notice' if f.severity is FindingSeverity.INFO else 'warning'} "
+        f"file={_escape_property(_display_path(f.source_path, base_dir))},line={f.line},"
         f"title={_escape_property(_finding_title(f))}::{_escape_data(finding_message(f))}\n"
         for f in report.findings
     )
@@ -216,6 +238,10 @@ def render_github_scan(report: ScanReport, *, base_dir: Path) -> str:
 def _finding_title(finding: Finding) -> str:
     if ReasonCode.UNUSED_IMPORT_COLUMNS in finding.reason_codes:
         return "dbt-refmerge: unused import columns"
+    if ReasonCode.TRANSFORM_SHARES_UPSTREAM in finding.reason_codes:
+        return "dbt-refmerge: shared upstream"
+    if not finding.cte_names:
+        return "dbt-refmerge: model not analyzed"
     return "dbt-refmerge: duplicate import CTEs"
 
 

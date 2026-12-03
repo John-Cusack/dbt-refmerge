@@ -1,0 +1,85 @@
+"""Smoke test: scan stays fast on a project the size of a large production one (synthetic models)."""
+
+import sys
+import time
+from collections.abc import Callable
+
+import pytest
+
+from dbt_refmerge.config import AppConfig
+from dbt_refmerge.orchestrator import RefmergeService, ScanRequest
+
+MODELS = 1_000
+REFERENCE_ITERATIONS = 1_000_000
+REFERENCE_RUNS = 3
+# Local CPython 3.13 measured a best-of-three ratio of 43.6; 88 gives about 2x headroom,
+# while a 3x scan slowdown exceeds the normalized budget.
+NORMALIZED_BUDGET_MULTIPLIER = 88.0
+
+
+def _model(index: int) -> str:
+    upstream = f"stg_{index % 97}"
+    return (
+        "{{ config(materialized='table', tags=['finance']) }}\n\n"
+        f"with orders as (select * from {{{{ ref('{upstream}') }}}})\n"
+        f", customers as (select customer_id, customer_name from {{{{ ref('dim_{index % 13}') }}}})\n"
+        f", daily as (\n    select order_day, count(*) as n\n    from {{{{ ref('{upstream}') }}}}\n    group by 1\n)\n"
+        ", recent as (\n    select order_id, order_day from orders\n"
+        "    {% if is_incremental() %} where updated_at > (select max(updated_at) from {{ this }}) {% endif %}\n)\n"
+        ", final as (\n"
+        "    select\n"
+        "        orders.order_id\n"
+        "      , customers.customer_name -- the display name (not the legal one)\n"
+        "      , daily.n\n"
+        "    from orders\n"
+        "    join customers on orders.customer_id = customers.customer_id\n"
+        "    join daily on orders.order_day = daily.order_day\n"
+        "    join recent on orders.order_id = recent.order_id\n"
+        "    where orders.note <> 'it\\'s ('\n"
+        ")\n"
+        "select order_id, customer_name, n from final\n"
+    )
+
+
+def _reference_workload() -> int:
+    result = 0
+    for value in range(REFERENCE_ITERATIONS):
+        result = (result + value * 17) % 1_000_003
+    return result
+
+
+def _best_elapsed(run: Callable[[], object]) -> float:
+    elapsed = []
+    for _ in range(REFERENCE_RUNS):
+        started = time.perf_counter()
+        run()
+        elapsed.append(time.perf_counter() - started)
+    return min(elapsed)
+
+
+def _tracing() -> bool:
+    """Whether a tracer such as coverage is active. It slows the measured package but not the reference loop
+    (the test file isn't measured), so the ratio means nothing there; the other CI lanes time it untraced."""
+    monitoring = getattr(sys, "monitoring", None)
+    return sys.gettrace() is not None or (
+        monitoring is not None and monitoring.get_tool(monitoring.COVERAGE_ID) is not None
+    )
+
+
+def test_scan_of_a_thousand_models_stays_fast(make_project):
+    if _tracing():
+        pytest.skip("timing is not comparable under a coverage tracer")
+    root = make_project({f"models/area_{i % 20}/model_{i}.sql": _model(i) for i in range(MODELS)})
+    config = AppConfig(project_dir=root, adapter="snowflake")
+
+    def scan_once():
+        findings = RefmergeService().scan(ScanRequest(config=config)).findings
+        assert len({f.source_path for f in findings}) == MODELS
+
+    reference_elapsed = _best_elapsed(_reference_workload)
+    scan_elapsed = _best_elapsed(scan_once)
+
+    assert scan_elapsed < NORMALIZED_BUDGET_MULTIPLIER * reference_elapsed, (
+        f"scan/reference ratio was {scan_elapsed / reference_elapsed:.1f}; "
+        f"budget multiplier is {NORMALIZED_BUDGET_MULTIPLIER:.1f}"
+    )

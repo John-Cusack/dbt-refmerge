@@ -27,6 +27,10 @@ Codes are never renamed within a JSON `schema_version`.
 **Seen in:** `scan` findings. The source has duplicate imports, but whether they can be merged depends on the compiled SQL.
 **What to do:** run `check` on the model.
 
+### TRANSFORM_SHARES_UPSTREAM
+**Seen in:** `scan` findings, as information (`"severity": "info"`), which `--fail-on finding` never counts. Two or more CTEs read the same `ref()` or `source()`, but at most one of them imports it: the others transform it, with a join, second relation, `group by` or an aggregate or window in that CTE's select list outside subqueries, `qualify`, `distinct`, `top n`, a set operation or a row limit. A nested subquery does not make the outer CTE a transformation. A subquery inside a filter doesn't make an import a transformation. That is not a duplicate import, so there is nothing to merge. `cte_names` lists every CTE that reads the relation, and `line` points at the first transformation.
+**What to do:** nothing, unless the transformation could read the import CTE instead of the relation.
+
 ### SCHEMA_MISMATCH
 **Status:** `different`. The merged model's columns differ from the original's in name, order or exact type.
 **What to do:** nothing is applied. Report the model as a bug if the rewrite looked correct to you.
@@ -50,7 +54,13 @@ These refusals happen before anything touches the warehouse. None of them is a m
 - `WITH RECURSIVE`, or CTE column lists;
 - a name reserved for internal sentinels (`__r0__`).
 
+In `scan`, a finding with this code names two or more CTEs that import one relation, at least one of them in such a shape. A CTE that transforms the relation (a join, aggregate, window, `distinct` and so on) is not counted as an import; see `TRANSFORM_SHARES_UPSTREAM`. When `scan` can't parse the model at all, the lead is information only, with the parser's message in `detail`.
+
 **What to do:** merge by hand, or reshape the imports into plain column lists and run `check` again.
+
+### JINJA_BRANCH_CTE
+**Status:** `unverifiable`; also seen in `scan` findings, as information. A CTE is defined in two branches of one Jinja `{% if %}` block, such as `{% if is_incremental() %}` and its `{% else %}`. Only one branch is ever compiled, so this is not a duplicate CTE name, but dbt-refmerge reads the source with both branches present and doesn't analyze such a model. Loop bodies and their `{% else %}` blocks are not treated as alternatives. `scan` reports this only when the model also names one relation in two literal `ref()`/`source()` calls.
+**What to do:** nothing is required. To have the imports analyzed, define the CTE once and branch inside it.
 
 ### DIFFERENT_PREDICATE
 **Status:** `unverifiable`. The imports filter the relation differently, so merging them would change results.

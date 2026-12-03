@@ -13,7 +13,7 @@ Project-relative paths (`check` and `fix`) use forward slashes on every platform
   "schema_version": "1",
   "command": "scan",
   "project_dir": "/work/analytics",
-  "summary": {"findings": 1},
+  "summary": {"findings": 1, "info": 0},
   "findings": [
     {
       "model_unique_id": "model.analytics.orders",
@@ -22,7 +22,10 @@ Project-relative paths (`check` and `fix`) use forward slashes on every platform
       "cte_names": ["orders", "order_financials"],
       "status": "needs_compiled_analysis",
       "reason_codes": ["NEEDS_COMPILED_ANALYSIS"],
-      "line": 1
+      "line": 1,
+      "severity": "finding",
+      "relation": "ref('stg_orders')",
+      "detail": ""
     }
   ]
 }
@@ -33,10 +36,15 @@ Project-relative paths (`check` and `fix`) use forward slashes on every platform
 | `model_unique_id` | The dbt unique id, when `target/manifest.json` names the file. Otherwise `model.<file stem>`. |
 | `source_path` | Absolute path of the model file. |
 | `upstream_unique_id` | The imported model or source, when the manifest resolves it. Otherwise `""`. |
-| `cte_names` | Duplicate imports or imports that can be narrowed, as spelled in the source. Empty for unsupported shapes. |
+| `cte_names` | The CTEs involved, as spelled in the source: duplicate imports, imports that can be narrowed, or every CTE reading a shared relation. Empty only when the model couldn't be parsed. |
 | `status` | `needs_compiled_analysis` for every lead `scan` reports. |
-| `reason_codes` | `NEEDS_COMPILED_ANALYSIS` for duplicate imports, `UNUSED_IMPORT_COLUMNS` for column pruning, or `UNSUPPORTED_IMPORT_SHAPE` when imports can't be merged as written. |
-| `line` | 1-based line of the first duplicated import or projection that can be narrowed. |
+| `reason_codes` | `NEEDS_COMPILED_ANALYSIS` for duplicate imports, `UNUSED_IMPORT_COLUMNS` for column pruning, `UNSUPPORTED_IMPORT_SHAPE` when imports can't be merged as written, `TRANSFORM_SHARES_UPSTREAM` when a transformation reads an imported relation, or `JINJA_BRANCH_CTE`; see [reason codes](reason-codes.md). |
+| `line` | 1-based line of the first CTE involved (the first transformation for `TRANSFORM_SHARES_UPSTREAM`), the first projection that can be narrowed, or, for a model that couldn't be parsed, the first repeated `ref()`/`source()` call. |
+| `severity` | `finding`, or `info` for information that `--fail-on finding` never counts: `TRANSFORM_SHARES_UPSTREAM`, and models `scan` couldn't parse. |
+| `relation` | The `ref()` or `source()` call involved, as it reads in the source, such as `ref('stg_orders')` or `source('raw', 'orders')`. |
+| `detail` | Why a model couldn't be parsed, when it couldn't. Otherwise `""`. |
+| `summary.findings` | The number of leads in `findings`, of either severity. |
+| `summary.info` | How many of them have severity `info`. |
 
 ## check
 

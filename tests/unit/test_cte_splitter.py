@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from dbt_refmerge.analyze import FindingStatus
+from dbt_refmerge.analyze import FindingSeverity, FindingStatus
 from dbt_refmerge.domain import ReasonCode
 from dbt_refmerge.errors import SourceParseError
 from dbt_refmerge.orchestrator import detect_source_duplicates
@@ -57,7 +57,8 @@ def test_clause_words_used_as_predicate_operands_keep_the_import(predicate):
     assert cte.ref_call is not None
 
 
-def test_scan_reports_where_group_by_duplicate_as_unsupported_shape():
+def test_scan_reports_where_group_by_over_an_imported_relation_as_information():
+    # `group by` after the predicate makes `a` a transformation of ref('m'), not a second import of it.
     raw = _src(
         "with a as (select x from {{ ref('m') }} where x > 0 group by x),\n"
         "b as (select x from {{ ref('m') }})\n"
@@ -65,9 +66,12 @@ def test_scan_reports_where_group_by_duplicate_as_unsupported_shape():
     )
     finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"))
     assert finding is not None
-    assert (finding.status, finding.reason_codes) == (
+    assert (finding.status, finding.reason_codes, finding.severity, finding.cte_names, finding.relation) == (
         FindingStatus.NEEDS_COMPILED_ANALYSIS,
-        (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+        (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
+        FindingSeverity.INFO,
+        ("a", "b"),
+        "ref('m')",
     )
 
 

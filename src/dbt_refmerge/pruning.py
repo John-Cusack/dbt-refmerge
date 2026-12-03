@@ -238,8 +238,14 @@ def _plan(model: ParsedSourceModel, parsed: ParsedModel) -> tuple[PrunedImport, 
             if len(column_ref.parts) > 2:
                 # BigQuery's alias.struct.field syntax names the top-level struct
                 # column explicitly. Preserve that entire column, not just a field.
-                if parsed.dialect == "bigquery" and _identity(column_ref.parts[0], fold) in sources:
-                    require(cast(exp.Identifier, column_ref.parts[1]), [sources[_identity(column_ref.parts[0], fold)]])
+                if (
+                    parsed.dialect == "bigquery"
+                    and _identity(cast(exp.Expression, column_ref.parts[0]), fold) in sources
+                ):
+                    require(
+                        cast(exp.Identifier, column_ref.parts[1]),
+                        [sources[_identity(cast(exp.Expression, column_ref.parts[0]), fold)]],
+                    )
                     continue
                 raise _Unsupported
             ident = column_ref.this

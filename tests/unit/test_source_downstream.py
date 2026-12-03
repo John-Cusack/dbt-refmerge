@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from dbt_refmerge.analyze import FindingStatus
+from dbt_refmerge.analyze import FindingSeverity, FindingStatus
 from dbt_refmerge.domain import ReasonCode
 from dbt_refmerge.orchestrator import detect_source_duplicates
 from dbt_refmerge.source import has_unsupported_duplicate_candidates, parse_source_model
@@ -168,8 +168,11 @@ def test_scan_mixed_supported_and_unsupported_duplicate_imports():
     raw = b"with a as (select id from {{ ref('m') }}), b as (select distinct id from {{ ref('m') }}) select 1"
     finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"))
     assert finding is not None
-    assert (finding.status, finding.cte_names, finding.reason_codes) == (
+    # `distinct` makes `b` a transformation, not an import: information that names both CTEs.
+    assert (finding.status, finding.cte_names, finding.reason_codes, finding.severity, finding.line) == (
         FindingStatus.NEEDS_COMPILED_ANALYSIS,
-        (),
-        (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+        ("a", "b"),
+        (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
+        FindingSeverity.INFO,
+        1,
     )

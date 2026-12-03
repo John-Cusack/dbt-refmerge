@@ -41,15 +41,24 @@ dbt-refmerge scan [--project-dir PATH] [--adapter NAME] [--format text|json|gith
 
 Reads every `.sql` file under the project's `model-paths`. It reports a lead for each model where two or more CTEs import the same `ref()` or `source()`, or where a direct import can select fewer columns. No dbt command runs and nothing connects to a warehouse. If `target/manifest.json` exists, `scan` uses it to name the upstream model for duplicate imports. [Column pruning](column-pruning.md) describes supported SQL and conservative limits.
 
-A model whose CTE list `scan` can't parse (for example `WITH RECURSIVE`, or a CTE column list) is reported only when it names the same relation in two literal `ref()`/`source()` calls. It is reported with reason `UNSUPPORTED_IMPORT_SHAPE`.
+A model whose SQL doesn't start like a query, such as a Snowflake semantic view, is skipped. The first SQL word must be `with`, `select`, `from` or `values` (or the SQL starts with `(`), ignoring comments, Jinja tags, and the bodies of `{% set %}` blocks, macros and calls. A model whose SQL starts after a Jinja expression other than `config()` is always read, since the expression may render the start of the query.
+
+Strings and comments are read with the dialect's own rules: backslash escapes in strings on Snowflake, BigQuery, Databricks, Spark, Redshift and ClickHouse; `//` comments on Snowflake; `#` comments on BigQuery and ClickHouse; `$$...$$` strings on Snowflake and `$tag$...$tag$` strings on PostgreSQL-family adapters. Everywhere else, including PostgreSQL standard strings and Athena, a backslash is an ordinary character.
+
+Some leads are information only (`info` in the output), and `--fail-on finding` never counts them:
+
+- CTEs that transform a relation another CTE imports, reported as `TRANSFORM_SHARES_UPSTREAM`. A CTE is a transformation when it selects `distinct` or `top n`, calls an aggregate or a window (`over`) in its select list outside subqueries, or has a join, a second relation, `group by`, `having`, `qualify`, a set operation or a row limit after its `from`. Nested subqueries don't count, and transform evidence inside Jinja `{% if %}` blocks is ignored: a filtered, aliased or cast import is still an import, and two imports of one relation stay a finding.
+- A model whose CTE list `scan` can't parse (for example `WITH RECURSIVE`, or a CTE column list), reported only when it names the same relation in two literal `ref()`/`source()` calls. Its reason code is the parser's, usually `UNSUPPORTED_IMPORT_SHAPE`, or `JINJA_BRANCH_CTE` for a CTE defined in both branches of a Jinja `if`, and the parser's message is in the JSON `detail`.
+
+A model can have two leads: one for duplicate imports and one for column pruning.
 
 `--format` chooses the output:
 
-- `text` (default): one `path:line: message` line per lead, with paths relative to the project.
+- `text` (default): one `path:line: message` line per lead, with paths relative to the project. Informational leads read `path:line: info: message`.
 - `json`: the [scan document](json-output.md#scan). `--json` is the same as `--format json`, and combining `--json` with another `--format` is refused.
-- `github`: one GitHub Actions `::warning` workflow command per lead, at the line of the first duplicated import. Paths are relative to `GITHUB_WORKSPACE`, or to the working directory outside Actions. See [integrations](integrations.md).
+- `github`: one GitHub Actions `::warning` workflow command per lead (`::notice` for informational leads), at the lead's line. Paths are relative to `GITHUB_WORKSPACE`, or to the working directory outside Actions. See [integrations](integrations.md).
 
-`--fail-on finding` exits 2 when there is at least one lead. `scan` ignores every other level.
+`--fail-on finding` exits 2 when there is at least one lead that isn't information only. `scan` ignores every other level.
 
 ## check
 
@@ -108,7 +117,7 @@ Only views whose names match that run's naming pattern are dropped. Tables, and 
 |---|---|
 | 0 | Success, or nothing at or above `--fail-on` |
 | 1 | Operational error: bad configuration, dbt failed on the project, model not found, cleanup left views behind |
-| 2 | Policy: a lead (`scan`, or `check --fail-on finding`) or a proven, fixable merge (`check --fail-on fixable`) |
+| 2 | Policy: a lead that isn't information only (`scan`, or `check --fail-on finding`) or a proven, fixable merge (`check --fail-on fixable`) |
 | 3 | A merge changed the model's results (`different`) |
 | 4 | A merge could not be verified (`unverifiable` or `error`) |
 | 130 | Interrupted (Ctrl-C) |

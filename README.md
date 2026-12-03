@@ -40,6 +40,16 @@ cd your-dbt-project
 dbt-refmerge scan
 ```
 
+dbt-refmerge needs Python 3.11 or later. On an older Python, such as the 3.9 that ships with macOS, pip
+finds no release it may install and fails with `No matching distribution found`, naming dbt-refmerge or one
+of its dependencies (for example `typer>=0.26`). Check with `python3 --version`. If your Python is older,
+[uv](https://docs.astral.sh/uv/) can fetch a newer one just for dbt-refmerge:
+
+```sh
+uv tool install --python 3.12 dbt-refmerge    # puts dbt-refmerge on your PATH
+uvx --python 3.12 dbt-refmerge scan           # or run it once without installing
+```
+
 That's it. The dialect is detected automatically from your
 `profiles.yml`/`manifest.json` (override with `--adapter postgres` if
 needed). You'll get one line per opportunity:
@@ -49,7 +59,8 @@ models/marts/orders.sql:3: CTEs order_items, order_items_summary import model.sh
 ```
 
 Each line is a *lead*: two CTEs over the same upstream model that may merge
-into one. Then, on a branch:
+into one. Lines marked `info:` are context only, such as a model `scan` couldn't
+parse, and never fail `--fail-on finding`. Then, on a branch:
 
 ```sh
 git checkout -b refmerge-cleanup
@@ -88,7 +99,7 @@ pull request check (both need 0.2.0 or later; column pruning needs 0.3.0 or late
 ```
 
 ```yaml
-# a GitHub Actions step: annotates duplicate imports and column-pruning leads
+# a GitHub Actions step: annotates scan leads and informational notices
 - uses: John-Cusack/dbt-refmerge@v0.3.0
   with:
     adapter: snowflake
