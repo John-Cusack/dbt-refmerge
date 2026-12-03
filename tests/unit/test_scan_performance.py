@@ -12,9 +12,10 @@ from dbt_refmerge.orchestrator import RefmergeService, ScanRequest
 MODELS = 1_000
 REFERENCE_ITERATIONS = 1_000_000
 REFERENCE_RUNS = 3
-# Local CPython 3.13 measured a best-of-three ratio of 43.6; 88 gives about 2x headroom,
-# while a 3x scan slowdown exceeds the normalized budget.
-NORMALIZED_BUDGET_MULTIPLIER = 88.0
+# Since scan parses each model once, local CPython 3.12 measured best-of-three ratios of 16 to 27 (it was
+# 32 to 44 when every model was parsed twice); 64 gives over 2x headroom, while a 3x scan slowdown exceeds
+# the normalized budget.
+NORMALIZED_BUDGET_MULTIPLIER = 64.0
 
 
 def _model(index: int) -> str:

@@ -57,6 +57,7 @@ Other changes:
 - SQL inside a `{% set %}` block, a macro or a call block (a grant, a SQL header, an introspection query) is no
   longer read as the model's query in `scan`, `check` and `fix`. A model starting with such a block used to
   have its real CTE list ignored, so its duplicate imports were never found.
+- `scan` parses each model once instead of twice, which cuts its run time on large projects by about 40%.
 - Leads are ordered by file and then by line. In text output, informational leads follow all the leads that
   fail `--fail-on finding`, so those are never buried among them.
 - Type annotations in `pruning.py` work with newer sqlglot releases, whose `Column.parts` type made `mypy`

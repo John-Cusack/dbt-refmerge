@@ -246,8 +246,10 @@ def detect_source_duplicates(
     source_path: Path,
     fold_unquoted: FoldRule = "lower",
     dialect: str | None = None,
+    parsed: ParsedSourceModel | RefmergeError | None = None,
 ) -> Finding | None:
-    """The scan lead for CTEs that read one relation, or None.
+    """The scan lead for CTEs that read one relation, or None. ``parsed`` is ``source`` already parsed, or the
+    parser's refusal of it; without it the source is parsed here.
 
     In order of precedence: imports of one relation that can't be merged as written
     (``UNSUPPORTED_IMPORT_SHAPE``), duplicate imports (``NEEDS_COMPILED_ANALYSIS``), then, as information
@@ -284,9 +286,13 @@ def detect_source_duplicates(
     def names(ctes: Iterable[SourceCTE]) -> tuple[str, ...]:
         return tuple(dict.fromkeys(cte.identifier.source_text for cte in ctes))
 
-    try:
-        model = parse_source_model(source, fold_unquoted=fold_unquoted, dialect=dialect)
-    except RefmergeError as exc:
+    if parsed is None:
+        try:
+            parsed = parse_source_model(source, fold_unquoted=fold_unquoted, dialect=dialect)
+        except RefmergeError as error:
+            parsed = error
+    if isinstance(parsed, RefmergeError):
+        exc = parsed
         per_alternative = (
             _imported_twice_in_each_alternative(source, fold_unquoted, dialect)
             if exc.reason_code is ReasonCode.JINJA_BRANCH_CTE
@@ -328,6 +334,7 @@ def detect_source_duplicates(
         return lead(
             first_call, cte_names, (exc.reason_code,), first_call.span.start_byte, FindingSeverity.INFO, exc.message
         )
+    model = parsed
     groups = classify_shared_relations(model)
 
     def relation_of(ctes: tuple[SourceCTE, ...]) -> RefCall:
@@ -396,19 +403,22 @@ class RefmergeService:
         dialect = spec.sqlglot_dialect
         for path in sorted(files):
             data = path.read_bytes()
+            parsed_source: ParsedSourceModel | RefmergeError
             try:
                 parsed_source = parse_source_model(data, fold_unquoted=spec.fold_unquoted, dialect=dialect)
-            except RefmergeError:
-                parsed_source = None
+            except RefmergeError as exc:
+                parsed_source = exc
                 if not is_query_model(data, dialect):
                     continue  # e.g. a semantic view: DDL, not a query, so there are no imports to read
             rel = path.relative_to(project_dir).as_posix()
             uid = nodes_by_path.get(rel, f"model.{path.stem}")
-            finding = detect_source_duplicates(data, manifest, uid, path, spec.fold_unquoted, dialect)
+            finding = detect_source_duplicates(data, manifest, uid, path, spec.fold_unquoted, dialect, parsed_source)
             if finding is not None:
                 findings.append(finding)
-            prunings = plan_pruning(parsed_source, dialect) if parsed_source is not None else ()
-            if prunings and parsed_source is not None:
+            if isinstance(parsed_source, RefmergeError):
+                continue
+            prunings = plan_pruning(parsed_source, dialect)
+            if prunings:
                 pruned_names = {pruning.cte_identity for pruning in prunings}
                 pruned = [cte for cte in parsed_source.ctes if cte.identifier.identity.value in pruned_names]
                 call = cte_relation(parsed_source, pruned[0])
