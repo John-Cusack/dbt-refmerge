@@ -5,13 +5,33 @@ from pathlib import Path
 
 from dbt_refmerge.config import AppConfig
 from dbt_refmerge.domain import ReasonCode
-from dbt_refmerge.orchestrator import RefmergeService, ScanRequest, discover_model_files, project_relative_path
+from dbt_refmerge.orchestrator import (
+    RefmergeService,
+    ScanRequest,
+    _project_name,
+    discover_model_files,
+    project_relative_path,
+)
 
 DUPLICATE = (
     "with a as (\n    select\n        id,\n        customer_id\n    from {{ ref('stg') }}\n),\n"
     "b as (\n    select\n        id,\n        amount\n    from {{ ref('stg') }}\n)\n"
     "select a.customer_id, b.amount from a join b using (id)\n"
 )
+
+
+def test_project_name_reads_yaml_variant_when_yml_is_absent(tmp_path):
+    (tmp_path / "dbt_project.yaml").write_text("name: sample_project\n")
+
+    assert _project_name(tmp_path) == "sample_project"
+
+
+def test_project_name_returns_none_for_invalid_yaml_or_missing_files(tmp_path):
+    (tmp_path / "dbt_project.yml").write_text("name: [unterminated\n")
+    assert _project_name(tmp_path) is None
+
+    (tmp_path / "dbt_project.yml").unlink()
+    assert _project_name(tmp_path) is None
 
 
 def test_discover_model_files_uses_model_paths_relative_to_the_project(tmp_path):
@@ -87,6 +107,16 @@ def test_scan_resolves_the_upstream_through_the_manifest(make_project):
     root = make_project({"models/m.sql": DUPLICATE, "target/manifest.json": manifest})
 
     assert [(f.model_unique_id, f.upstream_unique_id) for f in _scan(root)] == [("model.p.m", "model.p.stg")]
+
+
+def test_scan_resolves_the_upstream_of_a_column_pruning_lead_through_the_manifest(make_project):
+    manifest = _manifest_json({"model.p.m": _node("m", ["model.p.stg"]), "model.p.stg": _node("stg")})
+    prunable = "with a as (select id, customer_id, amount from {{ ref('stg') }})\nselect a.id from a\n"
+    root = make_project({"models/m.sql": prunable, "target/manifest.json": manifest})
+
+    assert [(f.reason_codes, f.upstream_unique_id) for f in _scan(root)] == [
+        ((ReasonCode.UNUSED_IMPORT_COLUMNS,), "model.p.stg")
+    ]
 
 
 def test_scan_leaves_the_upstream_blank_when_the_manifest_cannot_resolve_it(make_project):

@@ -13,7 +13,7 @@ Project-relative paths (`check` and `fix`) use forward slashes on every platform
   "schema_version": "1",
   "command": "scan",
   "project_dir": "/work/analytics",
-  "summary": {"findings": 1, "info": 0},
+  "summary": {"findings": 1, "info": 0, "failing": 1},
   "findings": [
     {
       "model_unique_id": "model.analytics.orders",
@@ -36,15 +36,16 @@ Project-relative paths (`check` and `fix`) use forward slashes on every platform
 | `model_unique_id` | The dbt unique id, when `target/manifest.json` names the file. Otherwise `model.<file stem>`. |
 | `source_path` | Absolute path of the model file. |
 | `upstream_unique_id` | The imported model or source, when the manifest resolves it. Otherwise `""`. |
-| `cte_names` | The CTEs involved, as spelled in the source: duplicate imports, imports that can be narrowed, or every CTE reading a shared relation. Empty only when the model couldn't be parsed. |
-| `status` | `needs_compiled_analysis` for every lead `scan` reports. |
-| `reason_codes` | `NEEDS_COMPILED_ANALYSIS` for duplicate imports, `UNUSED_IMPORT_COLUMNS` for column pruning, `UNSUPPORTED_IMPORT_SHAPE` when imports can't be merged as written, `TRANSFORM_SHARES_UPSTREAM` when a transformation reads an imported relation, or `JINJA_BRANCH_CTE`; see [reason codes](reason-codes.md). |
+| `cte_names` | The CTEs involved, as spelled in the source: duplicate imports, imports that can be narrowed, or every CTE reading a shared relation. For a model that couldn't be parsed, empty, except that a `JINJA_BRANCH_CTE` lead names the CTE defined in alternative branches. |
+| `status` | `needs_compiled_analysis`, or `not_eligible` when there is nothing for `check` to do: `TRANSFORM_SHARES_UPSTREAM` leads (nothing to merge) and imports found by reading a model's Jinja if/else branches (`check` never rewrites such a model). |
+| `reason_codes` | `NEEDS_COMPILED_ANALYSIS` for duplicate imports, `UNUSED_IMPORT_COLUMNS` for column pruning, `UNSUPPORTED_IMPORT_SHAPE` when imports can't be merged as written, `TRANSFORM_SHARES_UPSTREAM` when a transformation reads an imported relation, or `JINJA_BRANCH_CTE`. A relation imported twice in every rendering of a model's Jinja if/else branches has two: `NEEDS_COMPILED_ANALYSIS` or `UNSUPPORTED_IMPORT_SHAPE`, then `JINJA_BRANCH_CTE`. See [reason codes](reason-codes.md). |
 | `line` | 1-based line of the first CTE involved (the first transformation for `TRANSFORM_SHARES_UPSTREAM`), the first projection that can be narrowed, or, for a model that couldn't be parsed, the first repeated `ref()`/`source()` call. |
 | `severity` | `finding`, or `info` for information that `--fail-on finding` never counts: `TRANSFORM_SHARES_UPSTREAM`, and models `scan` couldn't parse. |
 | `relation` | The `ref()` or `source()` call involved, as it reads in the source, such as `ref('stg_orders')` or `source('raw', 'orders')`. |
-| `detail` | Why a model couldn't be parsed, when it couldn't. Otherwise `""`. |
+| `detail` | Why a model couldn't be parsed, when it couldn't (also on a lead found by reading its Jinja branches one at a time). Otherwise `""`. |
 | `summary.findings` | The number of leads in `findings`, of either severity. |
 | `summary.info` | How many of them have severity `info`. |
+| `summary.failing` | How many of them have severity `finding`: `--fail-on finding` exits 2 exactly when this is above 0. |
 
 ## check
 

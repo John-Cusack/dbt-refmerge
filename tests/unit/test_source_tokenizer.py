@@ -66,6 +66,17 @@ def test_scan_finds_the_snowflake_duplicate_behind_a_backslash_escape(make_proje
         ("redshift", "note <> 'it\\'s (pending'"),
         ("bigquery", 'note <> "it\\"s (pending"'),
         ("databricks", "note <> 'it\\'s (pending'"),
+        ("bigquery", "note <> '''it's (pending'''"),
+        ("bigquery", 'note <> """it\'s "a" (pending"""'),
+        ("bigquery", "note <> '''it\\''' ('''"),
+        ("postgres", "note <> E'it\\'s (pending'"),
+        ("duckdb", "note <> e'it\\'s (pending'"),
+        ("materialize", "note <> E'it\\'s (pending'"),
+        ("oracle", "note <> q'[it's (pending]'"),
+        ("oracle", "note <> Q'{it's (pending}'"),
+        ("oracle", "note <> q'(it's (pending)'"),
+        ("oracle", "note <> q'<it's (pending>'"),
+        ("oracle", "note <> nq'!it's (pending!'"),
     ],
 )
 def test_other_dialects_lex_their_own_strings(dialect, predicate):
@@ -111,8 +122,48 @@ def test_each_adapter_reads_the_same_sql_with_its_own_string_and_comment_rules(a
         ("snowflake", "'unterminated \\", ["string"]),
         ("snowflake", "'unterminated", ["string"]),
         (None, "'a\\' b'", ["string", "space", "word", "string"]),
+        ("bigquery", "'''unterminated \\", ["string"]),
+        ("bigquery", "'''''' x", ["string", "space", "word"]),
+        ("postgres", "type'x'", ["word", "string"]),
+        ("postgres", "E'a\\'", ["string"]),
+        (None, "E'a\\' b'", ["word", "string", "space", "word", "string"]),
+        ("oracle", "q'[unterminated", ["word", "string"]),
+        ("oracle", "q'x'", ["word", "string"]),
     ],
-    ids=["snowflake-$$", "postgres-tag", "dollar-in-word", "trailing-backslash", "unterminated", "ansi-backslash"],
+    ids=[
+        "snowflake-$$",
+        "postgres-tag",
+        "dollar-in-word",
+        "trailing-backslash",
+        "unterminated",
+        "ansi-backslash",
+        "bigquery-triple-unterminated",
+        "bigquery-triple-empty",
+        "e-inside-a-word",
+        "postgres-e-unterminated",
+        "ansi-e-string",
+        "oracle-q-unterminated",
+        "oracle-q-too-short",
+    ],
 )
 def test_token_kinds(dialect, text, kinds):
     assert [token.kind for token in tokenize_masked(text, dialect)] == kinds
+
+
+@pytest.mark.parametrize(
+    ("adapter", "predicate"),
+    [("bigquery", "note <> '''it's ('''"), ("postgres", "note <> E'it\\'s ('"), ("oracle", "note <> q'[it's (]'")],
+    ids=["bigquery-triple-quoted", "postgres-e-string", "oracle-q-quote"],
+)
+def test_scan_finds_the_duplicate_behind_a_dialect_string_form(make_project, adapter, predicate):
+    # Read with quote-doubling rules alone, each string swallows a paren: an `unbalanced CTE parens`
+    # information lead instead of the finding.
+    with pytest.raises(SourceParseError, match="unbalanced CTE parens"):
+        parse_source_model(_two_imports(predicate).encode())
+    root = make_project({"models/m.sql": _two_imports(predicate)})
+
+    findings = RefmergeService().scan(ScanRequest(config=AppConfig(project_dir=root, adapter=adapter))).findings
+
+    assert [(f.reason_codes, f.severity, f.cte_names) for f in findings] == [
+        ((ReasonCode.NEEDS_COMPILED_ANALYSIS,), FindingSeverity.FINDING, ("a", "b"))
+    ]

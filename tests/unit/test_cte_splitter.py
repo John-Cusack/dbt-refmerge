@@ -67,7 +67,7 @@ def test_scan_reports_where_group_by_over_an_imported_relation_as_information():
     finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"))
     assert finding is not None
     assert (finding.status, finding.reason_codes, finding.severity, finding.cte_names, finding.relation) == (
-        FindingStatus.NEEDS_COMPILED_ANALYSIS,
+        FindingStatus.NOT_ELIGIBLE,
         (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
         FindingSeverity.INFO,
         ("a", "b"),

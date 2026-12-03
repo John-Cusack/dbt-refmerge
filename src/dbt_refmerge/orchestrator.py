@@ -42,6 +42,7 @@ from dbt_refmerge.errors import (
     RefmergeError,
     SemanticError,
     SourceChangedError,
+    SourceParseError,
 )
 from dbt_refmerge.pruning import PrunedImport, apply_expected_pruning, plan_pruning
 from dbt_refmerge.rewrite import apply_edits, build_plan, plan_source_changes
@@ -53,14 +54,16 @@ from dbt_refmerge.semantics import (
     semantic_fingerprint,
 )
 from dbt_refmerge.source import (
+    ParsedSourceModel,
+    classify_shared_relations,
     cte_relation,
     decode_source,
     describe_call,
+    has_unsupported_duplicate_candidates,
     is_query_model,
-    is_transform_cte,
+    jinja_alternatives,
     mask_jinja,
     parse_source_model,
-    shared_relation_groups,
     source_sha256,
 )
 from dbt_refmerge.verification.runner import VerificationRequest, VerifyRunner, cleanup_run, verify_postgres_batch
@@ -144,6 +147,22 @@ def _model_paths(project_dir: Path) -> list[str]:
     return ["models"]
 
 
+def _project_name(project_dir: Path) -> str | None:
+    import yaml
+
+    for filename in ("dbt_project.yml", "dbt_project.yaml"):
+        path = project_dir / filename
+        if not path.is_file():
+            continue
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            return None
+        name = raw.get("name") if isinstance(raw, dict) else None
+        return name if isinstance(name, str) else None
+    return None
+
+
 def discover_model_files(project_dir: Path) -> list[Path]:
     """SQL files under the project's model paths. Paths escaping the project are ignored."""
     root = project_dir.resolve()
@@ -210,6 +229,40 @@ def _resolve_upstream(manifest: ManifestView | None, model_uid: str, call: RefCa
         return ""
 
 
+def _imported_twice(
+    model: ParsedSourceModel, project_name: str | None
+) -> dict[tuple[object, ...], tuple[RefCall, tuple[SourceCTE, ...], bool]]:
+    """Every relation the model imports two or more times, by its call as written: the call, the imports, and
+    whether one of them is written in a shape that can't be merged."""
+    groups = classify_shared_relations(model, project_name)
+    found: dict[tuple[object, ...], tuple[RefCall, tuple[SourceCTE, ...], bool]] = {}
+    for imports, unsupported in [*((g, True) for g in groups.unsupported), *((g, False) for g in groups.duplicates)]:
+        call = cte_relation(model, imports[0])
+        assert call is not None  # every grouped CTE reads one literal relation
+        package = call.package or project_name if call.kind == "ref" else call.package
+        identity = (call.kind, package, call.name, call.source_name, call.version)
+        found.setdefault(identity, (call, imports, unsupported))
+    return found
+
+
+def _imported_twice_in_each_alternative(
+    source: bytes, fold_unquoted: FoldRule, dialect: str | None, project_name: str | None
+) -> list[dict[tuple[object, ...], tuple[RefCall, tuple[SourceCTE, ...], bool]]] | None:
+    """``_imported_twice`` for each rendering of the model's Jinja if/else branches, or None when there are no
+    alternatives to read or one of them can't be parsed either."""
+    found = []
+    for alternative in jinja_alternatives(source):
+        try:
+            found.append(
+                _imported_twice(
+                    parse_source_model(alternative, fold_unquoted=fold_unquoted, dialect=dialect), project_name
+                )
+            )
+        except RefmergeError:
+            return None
+    return found or None
+
+
 def detect_source_duplicates(
     source: bytes,
     manifest: ManifestView | None,
@@ -217,84 +270,122 @@ def detect_source_duplicates(
     source_path: Path,
     fold_unquoted: FoldRule = "lower",
     dialect: str | None = None,
+    parsed: ParsedSourceModel | RefmergeError | None = None,
+    project_name: str | None = None,
 ) -> Finding | None:
-    """The scan lead for CTEs that read one relation, or None.
+    """The scan lead for CTEs that read one relation, or None. ``parsed`` is ``source`` already parsed, or the
+    parser's refusal of it; without it the source is parsed here.
 
     In order of precedence: imports of one relation that can't be merged as written
     (``UNSUPPORTED_IMPORT_SHAPE``), duplicate imports (``NEEDS_COMPILED_ANALYSIS``), then, as information
-    only, transformation CTEs reading a relation another CTE reads (``TRANSFORM_SHARES_UPSTREAM``). A
-    model the parser refuses is an informational lead when two literal calls in it may name one relation.
+    only, transformation CTEs reading a relation another CTE reads (``TRANSFORM_SHARES_UPSTREAM``).
+
+    A model that defines a CTE in alternative Jinja if/else branches (``JINJA_BRANCH_CTE``) is read once per
+    combination of branches. A relation imported twice in every combination is a finding that carries both
+    codes; one imported twice in none gives no lead. Any other model the parser refuses is an informational
+    lead when two literal calls in it may name one relation.
     """
 
     def lead(
         call: RefCall,
         cte_names: tuple[str, ...],
-        code: ReasonCode,
+        codes: tuple[ReasonCode, ...],
         line_byte: int,
         severity: FindingSeverity = FindingSeverity.FINDING,
         detail: str = "",
+        status: FindingStatus = FindingStatus.NEEDS_COMPILED_ANALYSIS,
     ) -> Finding:
         return Finding(
             model_unique_id=model_uid,
             source_path=source_path,
             upstream_unique_id=_resolve_upstream(manifest, model_uid, call),
             cte_names=cte_names,
-            status=FindingStatus.NEEDS_COMPILED_ANALYSIS,
-            reason_codes=(code,),
+            status=status,
+            reason_codes=codes,
             line=_line_of(source, line_byte),
             severity=severity,
             relation=describe_call(call),
             detail=detail,
         )
 
-    try:
-        model = parse_source_model(source, fold_unquoted=fold_unquoted, dialect=dialect)
-    except RefmergeError as exc:
+    def names(ctes: Iterable[SourceCTE]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(cte.identifier.source_text for cte in ctes))
+
+    if parsed is None:
+        try:
+            parsed = parse_source_model(source, fold_unquoted=fold_unquoted, dialect=dialect)
+        except RefmergeError as error:
+            parsed = error
+    if isinstance(parsed, RefmergeError):
+        exc = parsed
+        per_alternative = (
+            _imported_twice_in_each_alternative(source, fold_unquoted, dialect, project_name)
+            if exc.reason_code is ReasonCode.JINJA_BRANCH_CTE
+            else None
+        )
+        if per_alternative is not None:
+            if not any(per_alternative):
+                return None  # every rendering was read, and none imports a relation twice
+            in_every = set(per_alternative[0]).intersection(*per_alternative[1:])
+            if in_every:
+                relation = min(
+                    in_every, key=lambda r: min(found[r][1][0].cte_span.start_byte for found in per_alternative)
+                )
+                found_here = [found[relation] for found in per_alternative]
+                call = found_here[0][0]
+                branch_imports = sorted(
+                    (cte for _c, ctes, _u in found_here for cte in ctes), key=lambda c: c.cte_span.start_byte
+                )
+                code = (
+                    ReasonCode.UNSUPPORTED_IMPORT_SHAPE
+                    if any(unsupported for _c, _i, unsupported in found_here)
+                    else ReasonCode.NEEDS_COMPILED_ANALYSIS
+                )
+                return lead(
+                    call,
+                    names(branch_imports),
+                    (code, ReasonCode.JINJA_BRANCH_CTE),
+                    branch_imports[0].cte_span.start_byte,
+                    detail=exc.message,
+                    status=FindingStatus.NOT_ELIGIBLE,  # check never rewrites such a model
+                )
         # The parser can't tell an import from any other use of a relation, so a model it cannot read is
         # only information, and only worth giving when it may name one relation in two literal calls.
         duplicate_calls = _first_duplicate_calls(_literal_calls(source))
         if duplicate_calls is None:
             return None
         first_call = duplicate_calls[0]
-        return lead(first_call, (), exc.reason_code, first_call.span.start_byte, FindingSeverity.INFO, exc.message)
-    unsupported: list[tuple[SourceCTE, ...]] = []
-    duplicates: list[tuple[SourceCTE, ...]] = []
-    shared: list[tuple[tuple[SourceCTE, ...], tuple[SourceCTE, ...]]] = []
-    for group in shared_relation_groups(model):
-        imports = tuple(cte for cte in group if not is_transform_cte(model, cte))
-        if len(imports) < 2:
-            shared.append((group, tuple(cte for cte in group if cte not in imports)))
-        elif all(cte.ref_call is not None for cte in imports):
-            duplicates.append(imports)
-        else:
-            unsupported.append(imports)
-
-    def names(ctes: tuple[SourceCTE, ...]) -> tuple[str, ...]:
-        return tuple(cte.identifier.source_text for cte in ctes)
+        cte_names = exc.cte_names if isinstance(exc, SourceParseError) else ()
+        return lead(
+            first_call, cte_names, (exc.reason_code,), first_call.span.start_byte, FindingSeverity.INFO, exc.message
+        )
+    model = parsed
+    groups = classify_shared_relations(model, project_name)
 
     def relation_of(ctes: tuple[SourceCTE, ...]) -> RefCall:
         call = cte_relation(model, ctes[0])
         assert call is not None  # every grouped CTE reads one literal relation
         return call
 
-    if unsupported:
-        imports = unsupported[0]
+    if groups.unsupported:
+        imports = groups.unsupported[0]
         return lead(
-            relation_of(imports), names(imports), ReasonCode.UNSUPPORTED_IMPORT_SHAPE, imports[0].cte_span.start_byte
+            relation_of(imports), names(imports), (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,), imports[0].cte_span.start_byte
         )
-    if duplicates:
-        imports = duplicates[0]
+    if groups.duplicates:
+        imports = groups.duplicates[0]
         return lead(
-            relation_of(imports), names(imports), ReasonCode.NEEDS_COMPILED_ANALYSIS, imports[0].cte_span.start_byte
+            relation_of(imports), names(imports), (ReasonCode.NEEDS_COMPILED_ANALYSIS,), imports[0].cte_span.start_byte
         )
-    if shared:
-        group, transforms = shared[0]
+    if groups.transforms:
+        group, transforms = groups.transforms[0]
         return lead(
             relation_of(group),
             names(group),
-            ReasonCode.TRANSFORM_SHARES_UPSTREAM,
+            (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
             transforms[0].cte_span.start_byte,
             FindingSeverity.INFO,
+            status=FindingStatus.NOT_ELIGIBLE,  # nothing to merge
         )
     return None
 
@@ -329,6 +420,7 @@ class RefmergeService:
             profile=request.config.profile,
             target=request.config.target,
         )
+        project_name = (manifest.metadata.project_name if manifest is not None else None) or _project_name(project_dir)
         nodes_by_path = {
             node.original_file_path.replace("\\", "/"): node.unique_id
             for node in (_project_models(manifest) if manifest is not None else [])
@@ -337,19 +429,24 @@ class RefmergeService:
         dialect = spec.sqlglot_dialect
         for path in sorted(files):
             data = path.read_bytes()
+            parsed_source: ParsedSourceModel | RefmergeError
             try:
                 parsed_source = parse_source_model(data, fold_unquoted=spec.fold_unquoted, dialect=dialect)
-            except RefmergeError:
-                parsed_source = None
+            except RefmergeError as exc:
+                parsed_source = exc
                 if not is_query_model(data, dialect):
                     continue  # e.g. a semantic view: DDL, not a query, so there are no imports to read
             rel = path.relative_to(project_dir).as_posix()
             uid = nodes_by_path.get(rel, f"model.{path.stem}")
-            finding = detect_source_duplicates(data, manifest, uid, path, spec.fold_unquoted, dialect)
+            finding = detect_source_duplicates(
+                data, manifest, uid, path, spec.fold_unquoted, dialect, parsed_source, project_name
+            )
             if finding is not None:
                 findings.append(finding)
-            prunings = plan_pruning(parsed_source, dialect) if parsed_source is not None else ()
-            if prunings and parsed_source is not None:
+            if isinstance(parsed_source, RefmergeError):
+                continue
+            prunings = plan_pruning(parsed_source, dialect)
+            if prunings:
                 pruned_names = {pruning.cte_identity for pruning in prunings}
                 pruned = [cte for cte in parsed_source.ctes if cte.identifier.identity.value in pruned_names]
                 call = cte_relation(parsed_source, pruned[0])
@@ -357,7 +454,7 @@ class RefmergeService:
                     Finding(
                         model_unique_id=uid,
                         source_path=path,
-                        upstream_unique_id="",
+                        upstream_unique_id=_resolve_upstream(manifest, uid, call) if call is not None else "",
                         cte_names=tuple(cte.identifier.source_text for cte in pruned),
                         status=FindingStatus.NEEDS_COMPILED_ANALYSIS,
                         reason_codes=(ReasonCode.UNUSED_IMPORT_COLUMNS,),
@@ -365,8 +462,8 @@ class RefmergeService:
                         relation=describe_call(call) if call is not None else "",
                     )
                 )
-        # Stable: a model's duplicate-import lead stays ahead of its column-pruning lead.
-        findings.sort(key=lambda f: (str(f.source_path), f.model_unique_id))
+        # By file, then line. Stable: on one line, a duplicate-import lead stays ahead of a column-pruning lead.
+        findings.sort(key=lambda f: (str(f.source_path), f.model_unique_id, f.line))
         return ScanReport(findings=tuple(findings))
 
     # -- check --
@@ -520,8 +617,6 @@ class RefmergeService:
         analysis_source = apply_edits(raw, tuple(pruning.edit for pruning in prunings))
         if prunings:
             parsed_src = _parse_src(analysis_source, fold_unquoted=spec.fold_unquoted, dialect=spec.sqlglot_dialect)
-        from dbt_refmerge.source import has_unsupported_duplicate_candidates
-
         if has_unsupported_duplicate_candidates(parsed_src):
             return refuse((ReasonCode.UNSUPPORTED_IMPORT_SHAPE,), src_path)
         try:

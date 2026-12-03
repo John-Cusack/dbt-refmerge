@@ -141,7 +141,13 @@ def test_downstream_ref_records_unqualified_identities_of_its_scope():
     ("sql", "expected"),
     [
         (_IMPORTS + "final as (select 1) select 1", False),
-        ("with a as (select id from {{ ref('m') }}), b as (select distinct id from {{ ref('m') }}) select 1", True),
+        ("with a as (select id from {{ ref('m') }}), b as (select id::int as id from {{ ref('m') }}) select 1", True),
+        ("with a as (select id from {{ ref('m') }}), b as (select distinct id from {{ ref('m') }}) select 1", False),
+        (
+            "with a as (select id from {{ ref('m') }}), b as (select id, count(*) as n from {{ ref('m') }} group by 1), "
+            "c as (select id from {{ ref('m') }}) select 1",
+            False,
+        ),
         ("with a as (select id from {{ ref('m') }}), b as (select distinct id from {{ ref('n') }}) select 1", False),
         (
             "with a as (select id from {{ ref('m') }}), "
@@ -154,6 +160,8 @@ def test_downstream_ref_records_unqualified_identities_of_its_scope():
     ids=[
         "all-supported",
         "one-unsupported",
+        "transform-beside-an-import",
+        "transform-beside-two-imports",
         "different-upstreams",
         "two-calls-in-unsupported",
         "no-call-in-unsupported",
@@ -170,7 +178,7 @@ def test_scan_mixed_supported_and_unsupported_duplicate_imports():
     assert finding is not None
     # `distinct` makes `b` a transformation, not an import: information that names both CTEs.
     assert (finding.status, finding.cte_names, finding.reason_codes, finding.severity, finding.line) == (
-        FindingStatus.NEEDS_COMPILED_ANALYSIS,
+        FindingStatus.NOT_ELIGIBLE,
         ("a", "b"),
         (ReasonCode.TRANSFORM_SHARES_UPSTREAM,),
         FindingSeverity.INFO,

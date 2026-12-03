@@ -13,7 +13,14 @@ from dbt_refmerge.config import AppConfig
 from dbt_refmerge.domain import ReasonCode
 from dbt_refmerge.errors import SourceParseError
 from dbt_refmerge.orchestrator import RefmergeService, ScanRequest, detect_source_duplicates
-from dbt_refmerge.source import describe_call, is_query_model, is_transform_cte, parse_source_model
+from dbt_refmerge.source import (
+    _AGGREGATE_FUNCTIONS,
+    _TRANSFORM_CLAUSES,
+    describe_call,
+    is_query_model,
+    is_transform_cte,
+    parse_source_model,
+)
 
 
 def _scan(root: Path, adapter: str = "snowflake"):
@@ -156,8 +163,12 @@ def test_scan_skips_a_non_query_model_even_when_its_columns_could_be_pruned(make
         "{% call set_sql_header(config) %}\ncreate or replace temporary function to_bool(s varchar) returns boolean "
         "as 'lower(s) = ''yes''';\n{%- endcall %}\n",
         "{%- call statement('cols', fetch_result=True) -%} show columns in table {{ ref('events') }} {%- endcall -%}\n",
+        # SQL captured by a set block used to be read as the model's query, hiding the duplicates after it.
+        "{% set grants %}grant select on {{ this }} to role reporting{% endset %}\n",
+        "{%- set prior -%}\nwith old as (select id from {{ ref('archive') }}) select * from old\n{%- endset -%}\n",
+        "{% macro cols() %}select id, ts{% endmacro %}\n",
     ],
-    ids=["set-sql-header", "statement-call"],
+    ids=["set-sql-header", "statement-call", "set-block-grant", "set-block-with-a-cte", "macro-block"],
 )
 def test_scan_keeps_query_models_after_jinja_call_blocks(make_project, header):
     body = (
@@ -251,23 +262,189 @@ def test_other_repeated_cte_names_stay_duplicate_cte_names(definitions):
     )
 
 
-def test_scan_reports_a_jinja_branch_model_only_when_it_names_a_relation_twice(make_project):
+BRANCH_MESSAGE = "CTE base is defined in alternative branches of a Jinja if block"
+
+# The common incremental-model idiom: one CTE defined in both branches, then imports outside the block.
+INCREMENTAL = """{{ config(materialized='incremental') }}
+with
+{% if is_incremental() %}
+base as (select id, ts from {{ ref('events') }} where ts > (select max(ts) from {{ this }})),
+{% else %}
+base as (select id, ts from {{ ref('events') }}),
+{% endif %}
+kinds as (select id, kind from {{ ref('lookups') }}),
+labels as (select id, label from {{ ref('lookups') }})
+select base.id, kinds.kind, labels.label from base join kinds using (id) join labels using (id)
+"""
+
+
+def test_scan_reads_each_jinja_alternative_and_reports_an_import_repeated_in_every_one(make_project):
     second_read = BRANCHED.replace(
         "{% endif %}\n", "{% endif %}\n, lookup as (select event_id from {{ ref('events') }})\n"
     )
-    root = make_project({"models/single.sql": BRANCHED, "models/twice.sql": second_read})
+    root = make_project(
+        {"models/single.sql": BRANCHED, "models/twice.sql": second_read, "models/incremental.sql": INCREMENTAL}
+    )
 
     assert _summary(_scan(root)) == [
         (
+            "incremental.sql",
+            (ReasonCode.NEEDS_COMPILED_ANALYSIS, ReasonCode.JINJA_BRANCH_CTE),
+            FindingSeverity.FINDING,
+            ("kinds", "labels"),
+            8,
+            "ref('lookups')",
+            BRANCH_MESSAGE,
+        ),
+        (
+            # `src` selects *, a shape that can't be merged, beside `lookup` in both renderings.
             "twice.sql",
-            (ReasonCode.JINJA_BRANCH_CTE,),
-            FindingSeverity.INFO,
-            (),
+            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE, ReasonCode.JINJA_BRANCH_CTE),
+            FindingSeverity.FINDING,
+            ("src", "lookup"),
             1,
             "ref('events')",
-            "CTE base is defined in alternative branches of a Jinja if block",
+            BRANCH_MESSAGE,
+        ),
+    ]
+
+
+def test_jinja_alternatives_match_implicit_and_explicit_project_refs(make_project):
+    model = """with
+{% if is_incremental() %}
+a as (select id from {{ ref('events') }}),
+b as (select id from {{ ref('pkg', 'events') }}),
+{% else %}
+a as (select id from {{ ref('pkg', 'events') }}),
+b as (select id from {{ ref('events') }}),
+{% endif %}
+select a.id from a join b using (id)
+"""
+    root = make_project({"models/m.sql": model}, name="pkg")
+
+    assert _summary(_scan(root)) == [
+        (
+            "m.sql",
+            (ReasonCode.NEEDS_COMPILED_ANALYSIS, ReasonCode.JINJA_BRANCH_CTE),
+            FindingSeverity.FINDING,
+            ("a", "b"),
+            3,
+            "ref('events')",
+            "CTE a is defined in alternative branches of a Jinja if block",
         )
     ]
+
+
+def test_an_import_repeated_inside_every_branch_names_each_definition_once(make_project):
+    model = (
+        "with\n{% if is_incremental() %}\n"
+        "base as (select id, ts from {{ ref('events') }} where ts > 1),\n"
+        "amounts as (select id, amount from {{ ref('events') }} where ts > 1),\n"
+        "{% else %}\n"
+        "base as (select id, ts from {{ ref('events') }}),\n"
+        "amounts as (select id, amount::int as amount from {{ ref('events') }}),\n"
+        "{% endif %}\n"
+        "final as (select base.id, amounts.amount from base join amounts using (id))\n"
+        "select * from final\n"
+    )
+    root = make_project({"models/m.sql": model})
+
+    # One rendering can't be merged as written (the cast), so the lead fails closed.
+    assert _summary(_scan(root)) == [
+        (
+            "m.sql",
+            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE, ReasonCode.JINJA_BRANCH_CTE),
+            FindingSeverity.FINDING,
+            ("base", "amounts"),
+            3,
+            "ref('events')",
+            BRANCH_MESSAGE,
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        # Imported twice in the incremental rendering only: a lead, but not one that fails the hook.
+        (
+            ("{% else %}", "labels as (select id, label from {{ ref('lookups') }}),\n{% else %}"),
+            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, ("base",), 4, "ref('events')", BRANCH_MESSAGE)],
+        ),
+        # Imported once in every rendering: the branches were read, so nothing is reported.
+        (("", ""), []),
+        # An alternative the parser can't read either: the information lead, as before.
+        (
+            (
+                "base as (select id, ts from {{ ref('events') }}),\n{% endif %}",
+                "base (id, ts) as (select id, ts from {{ ref('events') }}),\n{% endif %}",
+            ),
+            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, ("base",), 4, "ref('events')", BRANCH_MESSAGE)],
+        ),
+        # More renderings than scan reads (2**5 here): the information lead, as before.
+        (
+            ("with\n", "with\n" + "{% if a %}{% else %}{% endif %}" * 4),
+            [((ReasonCode.JINJA_BRANCH_CTE,), FindingSeverity.INFO, ("base",), 4, "ref('events')", BRANCH_MESSAGE)],
+        ),
+    ],
+    ids=["one-rendering-only", "no-rendering", "unparseable-rendering", "too-many-renderings"],
+)
+def test_jinja_alternatives_that_do_not_all_import_twice_never_fail_the_hook(make_project, change, expected):
+    old, new = change
+    # Without `labels`, `lookups` is imported once in every rendering; each case adds one change to that.
+    once = INCREMENTAL.replace("labels as (select id, label from {{ ref('lookups') }})\n", "").replace(
+        "kinds as (select id, kind from {{ ref('lookups') }}),", "kinds as (select id, kind from {{ ref('lookups') }})"
+    )
+    assert old in once
+    root = make_project({"models/m.sql": once.replace(old, new)})
+
+    assert [entry[1:] for entry in _summary(_scan(root))] == expected
+
+
+def test_a_jinja_branch_information_lead_names_the_branch_cte_but_reads_as_not_analyzed(make_project):
+    only_once = (
+        INCREMENTAL.replace("labels as (select id, label from {{ ref('lookups') }})\n", "")
+        .replace("{% else %}", "labels as (select id, label from {{ ref('lookups') }}),\n{% else %}")
+        .replace(
+            "kinds as (select id, kind from {{ ref('lookups') }}),",
+            "kinds as (select id, kind from {{ ref('lookups') }})",
+        )
+    )
+    root = make_project({"models/m.sql": only_once})
+
+    text = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake")
+    github = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--format", "github")
+    (lead,) = json.loads(_cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--json").stdout)[
+        "findings"
+    ]
+
+    assert text.stdout == (
+        "models/m.sql:4: info: ref('events') appears more than once, but dbt-refmerge cannot read this model "
+        f"(JINJA_BRANCH_CTE: {BRANCH_MESSAGE})\n"
+    )
+    assert "title=dbt-refmerge%3A model not analyzed::" in github.stdout
+    assert (lead["cte_names"], lead["status"], lead["severity"]) == (["base"], "needs_compiled_analysis", "info")
+
+
+def test_the_cli_fails_the_hook_on_an_import_repeated_in_every_jinja_alternative(make_project):
+    root = make_project({"models/incremental.sql": INCREMENTAL})
+
+    result = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--fail-on", "finding")
+
+    assert result.exit_code == 2
+    assert result.output == (
+        "models/incremental.sql:8: CTEs kinds, labels import ref('lookups') however the model's Jinja if/else "
+        "branches render; dbt-refmerge cannot rewrite a model that defines a CTE in alternative branches, so "
+        "merge them by hand\n"
+    )
+    payload = json.loads(_cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--json").stdout)
+    assert payload["summary"] == {"findings": 1, "info": 0, "failing": 1}
+    (lead,) = payload["findings"]
+    assert (lead["status"], lead["reason_codes"], lead["cte_names"]) == (
+        "not_eligible",
+        ["NEEDS_COMPILED_ANALYSIS", "JINJA_BRANCH_CTE"],
+        ["kinds", "labels"],
+    )
 
 
 # ---------------------------------------------------------------- fallback precision
@@ -679,10 +856,27 @@ def test_a_select_star_import_with_a_transform_gets_both_leads(make_project):
     )
     root = make_project({"models/m.sql": body})
 
+    # In line order within the file.
     assert _summary(_scan(root)) == [
-        ("m.sql", (ReasonCode.TRANSFORM_SHARES_UPSTREAM,), FindingSeverity.INFO, ("a", "b"), 2, "ref('x')", ""),
         ("m.sql", (ReasonCode.UNUSED_IMPORT_COLUMNS,), FindingSeverity.FINDING, ("a",), 1, "ref('x')", ""),
+        ("m.sql", (ReasonCode.TRANSFORM_SHARES_UPSTREAM,), FindingSeverity.INFO, ("a", "b"), 2, "ref('x')", ""),
     ]
+
+
+def test_text_output_lists_information_after_every_lead_that_fails_the_hook(make_project):
+    transform = "with a as (select k from {{ ref('x') }})\n, b as (select distinct k from {{ ref('x') }})\nselect 1\n"
+    duplicate = "with a as (select k from {{ ref('y') }})\n, b as (select k, v from {{ ref('y') }})\nselect 1\n"
+    root = make_project({"models/a_info.sql": transform, "models/b_dup.sql": duplicate, "models/c_info.sql": transform})
+
+    result = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--fail-on", "finding")
+
+    assert result.exit_code == 2
+    assert [line.split(":")[0] for line in result.stdout.splitlines()] == [
+        "models/b_dup.sql",
+        "models/a_info.sql",
+        "models/c_info.sql",
+    ]
+    assert [" info: " in line for line in result.stdout.splitlines()] == [False, True, True]
 
 
 def test_information_never_fails_scan_and_reads_as_info(make_project):
@@ -699,7 +893,7 @@ def test_information_never_fails_scan_and_reads_as_info(make_project):
     )
     assert github.stdout.startswith("::notice file=")
     assert "title=dbt-refmerge%3A shared upstream::" in github.stdout
-    assert payload["summary"] == {"findings": 1, "info": 1}
+    assert payload["summary"] == {"findings": 1, "info": 1, "failing": 0}
     assert payload["findings"][0]["severity"] == "info"
 
     (root / "models" / "dup.sql").write_text(
@@ -815,7 +1009,7 @@ def test_every_lead_names_a_line_and_the_relation_involved(make_project):
 
     findings = _scan(root)
 
-    assert {f.reason_codes[0] for f in findings} == {
+    assert {code for f in findings for code in f.reason_codes} == {
         ReasonCode.JINJA_BRANCH_CTE,
         ReasonCode.UNSUPPORTED_IMPORT_SHAPE,
         ReasonCode.NEEDS_COMPILED_ANALYSIS,
@@ -843,3 +1037,47 @@ def test_describe_call_reads_like_the_source(call, expected):
     (cte,) = model.ctes
     assert cte.ref_call is not None
     assert describe_call(cte.ref_call) == expected
+
+
+# ---------------------------------------------------------------- every transform word counts
+
+# One clause per transform word, each the only transform word in its CTE.
+_CLAUSE_EXAMPLES = {
+    "JOIN": "join {{ ref('y') }} using (k)",
+    "GROUP": "group by k",
+    "HAVING": "having k > 1",
+    "QUALIFY": "qualify k = 1",
+    "WINDOW": "window w as (partition by k)",
+    "UNION": "union all select 1",
+    "INTERSECT": "intersect select 1",
+    "EXCEPT": "except select 1",
+    "MINUS": "minus select 1",
+    "LIMIT": "limit 10",
+    "FETCH": "fetch first 10 rows only",
+    "PIVOT": "pivot (sum(v) for k in (1, 2))",
+    "UNPIVOT": "unpivot (v for k in (c1, c2))",
+    "LATERAL": ", lateral flatten(input => v)",
+    "MATCH_RECOGNIZE": "match_recognize (partition by k pattern (a) define a as true)",
+}
+
+
+def _second_cte_is_a_transform(body: str) -> bool:
+    model = parse_source_model(f"with a as (select k from {{{{ ref('x') }}}}), b as ({body}) select 1".encode())
+    return is_transform_cte(model, model.ctes[1])
+
+
+def test_every_transform_clause_has_an_example():
+    assert set(_CLAUSE_EXAMPLES) == set(_TRANSFORM_CLAUSES)
+
+
+@pytest.mark.parametrize("word", sorted(_TRANSFORM_CLAUSES))
+def test_each_transform_clause_alone_makes_a_cte_a_transformation(word):
+    base = "select k, v from {{ ref('x') }} as t"
+    assert not _second_cte_is_a_transform(f"{base} where k > 0")
+    assert _second_cte_is_a_transform(f"{base} {_CLAUSE_EXAMPLES[word]}")
+
+
+@pytest.mark.parametrize("function", sorted(_AGGREGATE_FUNCTIONS))
+def test_each_aggregate_function_alone_makes_a_cte_a_transformation(function):
+    assert not _second_cte_is_a_transform(f"select k, {function.lower()} as v from {{{{ ref('x') }}}}")
+    assert _second_cte_is_a_transform(f"select k, {function.lower()}(v) as n from {{{{ ref('x') }}}}")

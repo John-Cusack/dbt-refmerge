@@ -307,33 +307,55 @@ class Token:
     end: int
 
 
-def _token_re(
-    line_comments: tuple[str, ...] = ("--",),
-    backslash_quotes: str = "",
-    dollar_strings: Literal["", "raw", "tagged"] = "",
-) -> re.Pattern[str]:
-    """The masked-SQL tokenizer for one dialect's lexical rules.
+@dataclass(frozen=True)
+class _Lexicon:
+    """One dialect's lexical rules for strings and comments.
 
     ``line_comments`` are the markers that start a comment running to the end of the line.
     ``backslash_quotes`` lists the string quote characters inside which a backslash escapes the next
     character. ``dollar_strings`` is "raw" for Snowflake's ``$$...$$`` and "tagged" for PostgreSQL's
-    ``$tag$...$tag$``; neither escapes anything inside.
+    ``$tag$...$tag$``; neither escapes anything inside. ``triple_quotes`` reads BigQuery's strings between
+    three single or three double quotes, ``escape_strings`` PostgreSQL's ``E'...'`` (where a backslash
+    escapes), and ``q_quotes`` Oracle's ``q'[...]'`` with any delimiter.
     """
 
-    def quoted(quote: str) -> str:
+    line_comments: tuple[str, ...] = ("--",)
+    backslash_quotes: str = ""
+    dollar_strings: Literal["", "raw", "tagged"] = ""
+    triple_quotes: bool = False
+    escape_strings: bool = False
+    q_quotes: bool = False
+
+
+def _token_re(lexicon: _Lexicon = _Lexicon()) -> re.Pattern[str]:
+    """The masked-SQL tokenizer for one dialect's lexical rules."""
+
+    def quoted(quote: str, backslash: bool) -> str:
         q = re.escape(quote)
-        if quote in backslash_quotes:
+        if backslash:
             return rf"{q}(?:[^{q}\\]|{q}{q}|\\.)*(?:{q}|\\?\Z)"
         return rf"{q}(?:[^{q}]|{q}{q})*{q}?"
 
-    comments = [re.escape(marker) + r"[^\n]*" for marker in sorted(line_comments, key=len, reverse=True)]
+    comments = [re.escape(marker) + r"[^\n]*" for marker in sorted(lexicon.line_comments, key=len, reverse=True)]
     comments.append(r"/\*.*?\*/")
-    strings = [quoted("'"), quoted('"'), quoted("`")]
-    if dollar_strings == "raw":
+    strings = [quoted(quote, quote in lexicon.backslash_quotes) for quote in ("'", '"', "`")]
+    if lexicon.dollar_strings == "raw":
         strings.insert(0, r"\$\$.*?\$\$")
-    elif dollar_strings == "tagged":
+    elif lexicon.dollar_strings == "tagged":
         # The tag group always takes part (possibly empty): a backreference to a group that didn't never matches.
         strings.insert(0, r"\$(?P<dollar_tag>(?:[A-Za-z_][A-Za-z0-9_]*)?)\$.*?\$(?P=dollar_tag)\$")
+    if lexicon.triple_quotes:
+        # Before the one-quote forms, which would read ''' as an empty string and an opening quote.
+        strings[:0] = [rf"{q * 3}(?:[^{q}\\]|\\.|{q}(?!{q}{q}))*(?:{q * 3}|\\?\Z)" for q in ("'", '"')]
+    if lexicon.escape_strings:
+        # Before words, which would read the E as an identifier; inside a word, the word's match comes first.
+        strings.insert(0, "[Ee]" + quoted("'", backslash=True))
+    if lexicon.q_quotes:
+        # q'[...]', q'{...}', q'(...)', q'<...>', or any other character repeated before the closing quote.
+        strings.insert(
+            0,
+            r"[Nn]?[Qq]'(?:\[.*?\]|\{.*?\}|\(.*?\)|<.*?>|(?P<q_delimiter>[^\s\[{(<]).*?(?P=q_delimiter))'",
+        )
     return re.compile(
         r"(?P<space>\s+)"
         rf"|(?P<comment>{'|'.join(comments)})"
@@ -347,37 +369,37 @@ def _token_re(
 _TOKEN_RE = _token_re()
 
 
-# Each warehouse's own string and comment rules, by sqlglot dialect name: line-comment markers, the string
-# quotes in which a backslash escapes the next character, and dollar-quoted strings. Written out rather than
-# read from sqlglot, whose tokenizers vary between releases and mix in other engines' rules (Athena's lists
-# Hive's backslash escapes, but Athena queries run on Trino, where a backslash is an ordinary character).
+# Each warehouse's own string and comment rules, by sqlglot dialect name. Written out rather than read from
+# sqlglot, whose tokenizers vary between releases and mix in other engines' rules (Athena's lists Hive's
+# backslash escapes, but Athena queries run on Trino, where a backslash is an ordinary character).
 # PostgreSQL standard strings, and every dialect not listed, keep a backslash literal.
-_LEXICONS: dict[str, tuple[tuple[str, ...], str, Literal["", "raw", "tagged"]]] = {
-    "snowflake": (("--", "//"), "'", "raw"),
-    "bigquery": (("--", "#"), "'\"", ""),
-    "databricks": (("--",), "'\"", ""),
-    "spark": (("--",), "'\"", ""),
-    "redshift": (("--",), "'", "tagged"),
-    "clickhouse": (("--", "#"), "'", "tagged"),
-    "postgres": (("--",), "", "tagged"),
-    "duckdb": (("--",), "", "tagged"),
-    "materialize": (("--",), "", "tagged"),
+_LEXICONS: dict[str, _Lexicon] = {
+    "snowflake": _Lexicon(("--", "//"), "'", "raw"),
+    "bigquery": _Lexicon(("--", "#"), "'\"", triple_quotes=True),
+    "databricks": _Lexicon(("--",), "'\""),
+    "spark": _Lexicon(("--",), "'\""),
+    "redshift": _Lexicon(("--",), "'", "tagged"),
+    "clickhouse": _Lexicon(("--", "#"), "'", "tagged"),
+    "postgres": _Lexicon(("--",), "", "tagged", escape_strings=True),
+    "duckdb": _Lexicon(("--",), "", "tagged", escape_strings=True),
+    "materialize": _Lexicon(("--",), "", "tagged", escape_strings=True),
+    "oracle": _Lexicon(q_quotes=True),
 }
 
 
 @functools.cache
 def _dialect_token_re(dialect: str) -> re.Pattern[str]:
-    line_comments, backslash_quotes, dollar_strings = _LEXICONS.get(dialect, (("--",), "", ""))
-    return _token_re(line_comments, backslash_quotes, dollar_strings)
+    return _token_re(_LEXICONS.get(dialect, _Lexicon()))
 
 
 def tokenize_masked(masked_text: str, dialect: str | None = None) -> list[Token]:
     """Tokens of masked SQL. Without a dialect, only ``--`` and ``/* */`` comments and quote-doubling
     escapes are known; pass the sqlglot dialect to lex the warehouse's own strings and comments
-    (Snowflake ``//`` comments and ``$$...$$`` strings, backslash escapes where the warehouse has them)."""
+    (Snowflake ``//`` comments and ``$$...$$`` strings, BigQuery triple-quoted strings, PostgreSQL ``E''``
+    strings, Oracle ``q''`` strings, backslash escapes where the warehouse has them)."""
     pattern = _TOKEN_RE if dialect is None else _dialect_token_re(dialect)
     # Every char matches some group, so the tokens tile the text. lastgroup is the outermost group that
-    # matched, which closes last, so a dollar-quote tag group never names the token.
+    # matched, which closes last, so a dollar-quote tag or q-quote delimiter group never names the token.
     return [
         Token(kind=m.lastgroup or "punct", text=m.group(), start=m.start(), end=m.end())
         for m in pattern.finditer(masked_text)
@@ -432,6 +454,24 @@ class ParsedSourceModel:
 
 
 _MAIN_QUERY_KEYWORDS = frozenset({"SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "TABLE", "VALUES"})
+# Block tags whose body is not model SQL: `{% set x %}...{% endset %}` captures text into a variable, and
+# macro and call bodies render only where they are called.
+_NON_OUTPUT_BLOCK = re.compile(rb"\{%[-+]?\s*(?:(set)\s+[\w.,\s]+?[-+]?%\}|(macro|call)\b|(endset|endmacro|endcall)\b)")
+
+
+def _non_output_ranges(masked: MaskedSource) -> list[tuple[int, int]]:
+    """Byte ranges of the bodies of ``{% set %}`` blocks, macros and calls: SQL text that isn't the model's."""
+    hidden: list[tuple[int, int]] = []
+    open_blocks: list[int] = []
+    for jinja in masked.jinja_spans:
+        tag = _NON_OUTPUT_BLOCK.match(jinja.text) if jinja.kind == "statement" else None
+        if tag is None:
+            continue
+        if tag.group(3) is None:
+            open_blocks.append(jinja.span.end_byte)
+        else:  # a stray end tag hides nothing
+            hidden.append((open_blocks.pop() if open_blocks else jinja.span.start_byte, jinja.span.start_byte))
+    return hidden
 
 
 def parse_source_model(
@@ -443,6 +483,10 @@ def parse_source_model(
     masked = mask_jinja(decoded)
     tokens = tokenize_masked(masked.masked_text, dialect)
     sig = _significant(tokens)
+    # SQL in a `{% set %}` block, macro or call body (a grant, a header, an introspection query) is not the model's
+    # query, so its words never start or end the CTE list.
+    if hidden := _non_output_ranges(masked):
+        sig = [t for t in sig if not any(start <= decoded.char_to_byte[t.start] < end for start, end in hidden)]
     # The CTE list follows the first WITH, unless a SELECT comes first.
     with_idx = next(
         (idx for idx, tok in enumerate(sig) if tok.kind == "word" and tok.text.upper() in ("WITH", "SELECT")),
@@ -466,6 +510,7 @@ def parse_source_model(
                 raise SourceParseError(
                     ReasonCode.JINJA_BRANCH_CTE,
                     f"CTE {name.text} is defined in alternative branches of a Jinja if block",
+                    cte_names=(name.text,),
                 )
             raise SourceParseError(ReasonCode.UNSUPPORTED_IMPORT_SHAPE, "duplicate CTE name")
         seen_identities[ident.identity.value] = name
@@ -559,6 +604,92 @@ def _in_alternative_branches(masked: MaskedSource, first_byte: int, second_byte:
     if first is None or second is None:
         return False
     return any(block in second and second[block] != branch for block, branch in first.items())
+
+
+@dataclass(frozen=True)
+class _Branch:
+    start_byte: int  # the branch's content, between its opening tag and the next tag of its block
+    end_byte: int
+    blocks: tuple[_Block, ...]  # blocks nested in this branch
+
+
+@dataclass(frozen=True)
+class _Block:
+    branches: tuple[_Branch, ...]  # one per if/elif/else; a loop, or an if without alternatives, has one
+
+
+def _jinja_blocks(masked: MaskedSource) -> tuple[_Block, ...] | None:
+    """The source's top-level Jinja ``if`` and ``for`` blocks with their branches, or None when tags don't nest.
+
+    A loop's ``else`` stays part of the loop's one branch: it is not an alternative to the loop body.
+    """
+    root: list[_Block] = []
+    # (kind, finished branches, current branch's start byte, current branch's nested blocks), innermost last
+    stack: list[tuple[bytes, list[_Branch], int, list[_Block]]] = []
+    for jinja in masked.jinja_spans:
+        tag = _BRANCH_TAG.match(jinja.text) if jinja.kind == "statement" else None
+        keyword = tag.group(1) if tag else b""
+        if keyword in (b"if", b"for"):
+            stack.append((keyword, [], jinja.span.end_byte, []))
+        elif keyword in (b"elif", b"else"):
+            if not stack or (keyword == b"elif" and stack[-1][0] != b"if"):
+                return None
+            kind, branches, start, nested = stack[-1]
+            if kind == b"if":
+                branches.append(_Branch(start, jinja.span.start_byte, tuple(nested)))
+                stack[-1] = (kind, branches, jinja.span.end_byte, [])
+        elif keyword in (b"endif", b"endfor"):
+            if not stack or stack[-1][0] != keyword[3:]:
+                return None
+            _kind, branches, start, nested = stack.pop()
+            block = _Block((*branches, _Branch(start, jinja.span.start_byte, tuple(nested))))
+            (stack[-1][3] if stack else root).append(block)
+    return None if stack else tuple(root)
+
+
+def _blanked_ranges(blocks: tuple[_Block, ...], limit: int) -> list[list[tuple[int, int]]] | None:
+    """For each way to pick one branch of every block (and of the blocks nested in the picked branches), the
+    byte ranges of the branches not picked. None past ``limit`` ways."""
+    ways: list[list[tuple[int, int]]] = [[]]
+    for block in blocks:
+        options: list[list[tuple[int, int]]] = []
+        for picked in block.branches:
+            others = [(b.start_byte, b.end_byte) for b in block.branches if b is not picked]
+            nested = _blanked_ranges(picked.blocks, limit)
+            if nested is None:
+                return None
+            options.extend(others + ranges for ranges in nested)
+        ways = [way + option for way in ways for option in options]
+        if len(ways) > limit:
+            return None
+    return ways
+
+
+_NOT_A_LINE_BREAK = re.compile(rb"[^\r\n]")
+
+
+def jinja_alternatives(data: bytes, limit: int = 16) -> tuple[bytes, ...]:
+    """The source as each combination of Jinja ``if``/``elif``/``else`` branches would render it.
+
+    Every other branch's content is blanked byte for byte, keeping line breaks, so offsets and line numbers
+    are those of ``data``. Returns nothing when the source has no alternative branches, its tags don't nest,
+    or it has more than ``limit`` combinations. Only ``scan`` reads these: a rewrite must keep every branch.
+    """
+    try:
+        masked = mask_jinja(decode_source(data), reject_sentinel_names=False)
+    except SourceParseError:
+        return ()
+    blocks = _jinja_blocks(masked)
+    ways = _blanked_ranges(blocks, limit) if blocks is not None else None
+    if ways is None or len(ways) < 2:
+        return ()
+    alternatives: list[bytes] = []
+    for ranges in ways:
+        rendered = bytearray(data)
+        for start, end in ranges:
+            rendered[start:end] = _NOT_A_LINE_BREAK.sub(b" ", data[start:end])
+        alternatives.append(bytes(rendered))
+    return tuple(alternatives)
 
 
 # Clauses that can follow a WHERE predicate in some supported dialect. A predicate has no end
@@ -888,11 +1019,14 @@ def cte_relation(model: ParsedSourceModel, cte: SourceCTE) -> RefCall | None:
     return contained[0] if len(contained) == 1 else None
 
 
-def _call_key(call: RefCall) -> tuple[object, ...]:
-    return (call.kind, call.package, call.name, call.source_name, call.version)
+def _call_key(call: RefCall, project_name: str | None = None) -> tuple[object, ...]:
+    package = call.package or project_name if call.kind == "ref" else call.package
+    return (call.kind, package, call.name, call.source_name, call.version)
 
 
-def shared_relation_groups(model: ParsedSourceModel) -> tuple[tuple[SourceCTE, ...], ...]:
+def shared_relation_groups(
+    model: ParsedSourceModel, project_name: str | None = None
+) -> tuple[tuple[SourceCTE, ...], ...]:
     """CTEs grouped by the literal relation they read, for every relation two or more CTEs read.
 
     An unsupported CTE counts only when exactly one literal call could be its input. Groups and their
@@ -902,19 +1036,8 @@ def shared_relation_groups(model: ParsedSourceModel) -> tuple[tuple[SourceCTE, .
     for cte in model.ctes:
         call = cte_relation(model, cte)
         if call is not None:
-            grouped.setdefault(_call_key(call), []).append(cte)
+            grouped.setdefault(_call_key(call, project_name), []).append(cte)
     return tuple(tuple(group) for group in grouped.values() if len(group) >= 2)
-
-
-def has_unsupported_duplicate_candidates(model: ParsedSourceModel) -> bool:
-    """Return whether a duplicate literal-ref group contains an unsupported CTE.
-
-    Unsupported projection syntax deliberately clears ``SourceCTE.ref_call``.
-    Without this second look, two obvious literal imports could be reported as
-    NO_DUPLICATE_IMPORT, which is a fail-open diagnostic even though no rewrite
-    occurs. Dynamic Jinja is not treated as evidence.
-    """
-    return any(not all(cte.ref_call is not None for cte in group) for group in shared_relation_groups(model))
 
 
 # Clauses that, at the top level of a CTE body after its FROM, make it a transformation of its input rather
@@ -1054,10 +1177,49 @@ def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class SharedRelations:
+    """The CTEs that read one literal relation, split the way scan reports them and check acts on them.
+
+    Within each group, transformations of the relation (``is_transform_cte``) are not imports of it.
+    ``unsupported`` holds the imports of a relation imported two or more times when one of them is written in
+    a shape dbt-refmerge cannot merge; ``duplicates`` the imports when all are supported; ``transforms`` the
+    groups with fewer than two imports, each with its transformations. Every list is in source order.
+    """
+
+    unsupported: tuple[tuple[SourceCTE, ...], ...]
+    duplicates: tuple[tuple[SourceCTE, ...], ...]
+    transforms: tuple[tuple[tuple[SourceCTE, ...], tuple[SourceCTE, ...]], ...]
+
+
+def classify_shared_relations(model: ParsedSourceModel, project_name: str | None = None) -> SharedRelations:
+    """Split every relation two or more CTEs read into duplicate imports, unsupported imports and transforms."""
+    unsupported: list[tuple[SourceCTE, ...]] = []
+    duplicates: list[tuple[SourceCTE, ...]] = []
+    transforms: list[tuple[tuple[SourceCTE, ...], tuple[SourceCTE, ...]]] = []
+    for group in shared_relation_groups(model, project_name):
+        imports = tuple(cte for cte in group if not is_transform_cte(model, cte))
+        if len(imports) < 2:
+            transforms.append((group, tuple(cte for cte in group if cte not in imports)))
+        elif all(cte.ref_call is not None for cte in imports):
+            duplicates.append(imports)
+        else:
+            unsupported.append(imports)
+    return SharedRelations(tuple(unsupported), tuple(duplicates), tuple(transforms))
+
+
+def has_unsupported_duplicate_candidates(model: ParsedSourceModel) -> bool:
+    """Whether a relation is imported two or more times and one of those imports can't be merged as written.
+
+    Unsupported projection syntax deliberately clears ``SourceCTE.ref_call``. Without this second look, two
+    obvious literal imports could be reported as NO_DUPLICATE_IMPORT, which is a fail-open diagnostic even
+    though no rewrite occurs. A transformation of the relation is not an import of it, so it neither counts
+    here nor blocks merging the imports beside it. Dynamic Jinja is not treated as evidence.
+    """
+    return bool(classify_shared_relations(model).unsupported)
+
+
 _QUERY_STARTS = frozenset({"WITH", "SELECT", "FROM", "VALUES"})
-# Block tags whose body is not model SQL: `{% set x %}...{% endset %}` captures text into a variable, and
-# macro and call bodies render only where they are called.
-_NON_OUTPUT_BLOCK = re.compile(rb"\{%[-+]?\s*(?:(set)\s+[\w.,\s]+?[-+]?%\}|(macro|call)\b|(endset|endmacro|endcall)\b)")
 _CONFIG_CALL = re.compile(rb"\{\{[-+]?\s*config\s*\(")
 
 
@@ -1074,16 +1236,7 @@ def is_query_model(data: bytes, dialect: str | None = None) -> bool:
         masked = mask_jinja(decode_source(data), reject_sentinel_names=False)
     except SourceParseError:
         return True
-    hidden: list[tuple[int, int]] = []  # byte ranges of non-output block bodies
-    open_blocks: list[int] = []
-    for jinja in masked.jinja_spans:
-        tag = _NON_OUTPUT_BLOCK.match(jinja.text) if jinja.kind == "statement" else None
-        if tag is None:
-            continue
-        if tag.group(3) is None:
-            open_blocks.append(jinja.span.end_byte)
-        else:  # a stray end tag hides nothing
-            hidden.append((open_blocks.pop() if open_blocks else jinja.span.start_byte, jinja.span.start_byte))
+    hidden = _non_output_ranges(masked)
     char_to_byte = masked.decoded.char_to_byte
     first = next(
         (

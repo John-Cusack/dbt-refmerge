@@ -10,6 +10,10 @@ New reason codes (`scan` findings):
   relation stay a finding.
 - `JINJA_BRANCH_CTE`: a CTE defined in both branches of a Jinja `{% if %}`/`{% else %}` (or `elif`) is no
   longer reported as a duplicate CTE name. It is also the `check` refusal code for such models.
+  `scan` reads such a model once per rendering of its `if`/`elif`/`else` branches (up to 16), so the common
+  incremental idiom is still checked for duplicate imports: a relation imported twice in every rendering is a
+  failing lead with reason codes `NEEDS_COMPILED_ANALYSIS` (or `UNSUPPORTED_IMPORT_SHAPE`) and
+  `JINJA_BRANCH_CTE`, to merge by hand; a model whose renderings import nothing twice has no lead.
 
 New `info` severity:
 - Scan leads now have a severity, `finding` or `info`. `--fail-on finding` (the pre-commit default) exits 2
@@ -25,18 +29,37 @@ New JSON fields (`scan --json`):
 - `findings[].relation`: the `ref()` or `source()` call involved, as it reads in source, e.g. `ref('orders')`.
 - `findings[].detail`: the parser's message when a model couldn't be parsed, otherwise `""`.
 - `summary.info`: how many leads have severity `info`. `summary.findings` still counts every lead.
+- `summary.failing`: how many leads have severity `finding`, so a script can gate on it exactly as
+  `--fail-on finding` does.
+- `findings[].status` is `not_eligible` for `TRANSFORM_SHARES_UPSTREAM` leads and for imports found in every
+  rendering of a model's Jinja branches: there is nothing for `check` to do with either.
 
 Other changes:
+- `check` tells imports from transformations the way `scan` does. A CTE that aggregates, joins or otherwise
+  transforms a relation no longer makes `check` refuse the model with `UNSUPPORTED_IMPORT_SHAPE`: plain
+  imports of that relation beside it are merged and verified, and with fewer than two imports there is
+  nothing to merge (`NO_DUPLICATE_IMPORT`). `scan` used to send such models to `check`, which then refused
+  them.
 - `scan` skips models whose SQL doesn't start like a query, such as Snowflake semantic views, whose
   `TABLES(...)` DDL used to be read as a CTE list. Models whose query starts after a Jinja macro call, a
   `{% set %}` block, a macro or call block, comments or an `{% if %}` are still read.
 - Strings and comments are lexed with each warehouse's own rules in `scan`, `check` and `fix`: backslash
   escapes on Snowflake, BigQuery, Databricks, Spark, Redshift and ClickHouse; `//` comments on Snowflake; `#`
   comments on BigQuery and ClickHouse; `$$` strings on Snowflake and `$tag$` strings on PostgreSQL-family
-  adapters. PostgreSQL standard strings and Athena keep a backslash literal. Parens inside strings and
-  comments no longer cause `unbalanced CTE parens` or hide a CTE.
-- `UNSUPPORTED_IMPORT_SHAPE` scan findings name the imports involved instead of an empty `cte_names`.
+  adapters; triple-quoted strings on BigQuery; `E'...'` strings on PostgreSQL, DuckDB and Materialize; and
+  `q'[...]'` strings on Oracle. PostgreSQL standard strings and Athena keep a backslash literal. Parens
+  inside strings and comments no longer cause `unbalanced CTE parens` or hide a CTE.
+- `UNSUPPORTED_IMPORT_SHAPE` scan findings name the imports involved instead of an empty `cte_names`, and
+  informational `JINJA_BRANCH_CTE` leads name the CTE defined in alternative branches.
+- Column-pruning leads resolve `upstream_unique_id` through `target/manifest.json`, as duplicate-import
+  leads do, instead of leaving it empty.
 - A model's duplicate-import lead is no longer replaced by its column-pruning lead; both are reported.
+- SQL inside a `{% set %}` block, a macro or a call block (a grant, a SQL header, an introspection query) is no
+  longer read as the model's query in `scan`, `check` and `fix`. A model starting with such a block used to
+  have its real CTE list ignored, so its duplicate imports were never found.
+- `scan` parses each model once instead of twice, which cuts its run time on large projects by about 40%.
+- Leads are ordered by file and then by line. In text output, informational leads follow all the leads that
+  fail `--fail-on finding`, so those are never buried among them.
 - Type annotations in `pruning.py` work with newer sqlglot releases, whose `Column.parts` type made `mypy`
   fail on `main` too.
 - The README documents the Python 3.11 requirement and a `uv` install for older system Pythons.
