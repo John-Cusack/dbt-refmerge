@@ -1,5 +1,5 @@
-# Unreleased
-The next release will be 0.4.0. The `scan` JSON stays at `schema_version` "1": every change to it adds fields.
+# 0.4.0 (2026-12-03)
+The `scan` JSON stays at `schema_version` "1": every change to it adds fields.
 
 New reason codes (`scan` findings):
 - `TRANSFORM_SHARES_UPSTREAM` (information): a CTE transforms a relation that another CTE imports (it
