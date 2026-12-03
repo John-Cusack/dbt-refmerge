@@ -51,6 +51,8 @@ Other changes:
   inside strings and comments no longer cause `unbalanced CTE parens` or hide a CTE.
 - `UNSUPPORTED_IMPORT_SHAPE` scan findings name the imports involved instead of an empty `cte_names`.
 - A model's duplicate-import lead is no longer replaced by its column-pruning lead; both are reported.
+- Leads are ordered by file and then by line. In text output, informational leads follow all the leads that
+  fail `--fail-on finding`, so those are never buried among them.
 - Type annotations in `pruning.py` work with newer sqlglot releases, whose `Column.parts` type made `mypy`
   fail on `main` too.
 - The README documents the Python 3.11 requirement and a `uv` install for older system Pythons.

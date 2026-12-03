@@ -219,10 +219,12 @@ def _severity_prefix(finding: Finding) -> str:
 
 def render_human_scan(report: ScanReport, *, project_dir: Path) -> str:
     """One ``path:line: message`` lead per line, paths relative to the project. Informational leads, which
-    ``--fail-on finding`` ignores, read ``path:line: info: message``."""
+    ``--fail-on finding`` ignores, read ``path:line: info: message`` and follow every other lead, so the leads
+    that fail the hook are never buried among them."""
+    ordered = sorted(report.findings, key=lambda f: f.severity is FindingSeverity.INFO)
     return "".join(
         f"{_display_path(f.source_path, project_dir)}:{f.line}: {_severity_prefix(f)}{finding_message(f)}\n"
-        for f in report.findings
+        for f in ordered
     )
 
 

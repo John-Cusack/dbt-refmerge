@@ -56,7 +56,7 @@ A model can have two leads: one for duplicate imports and one for column pruning
 
 `--format` chooses the output:
 
-- `text` (default): one `path:line: message` line per lead, with paths relative to the project. Informational leads read `path:line: info: message`.
+- `text` (default): one `path:line: message` line per lead, with paths relative to the project. Informational leads read `path:line: info: message` and come after all other leads.
 - `json`: the [scan document](json-output.md#scan). `--json` is the same as `--format json`, and combining `--json` with another `--format` is refused.
 - `github`: one GitHub Actions `::warning` workflow command per lead (`::notice` for informational leads), at the lead's line. Paths are relative to `GITHUB_WORKSPACE`, or to the working directory outside Actions. See [integrations](integrations.md).
 

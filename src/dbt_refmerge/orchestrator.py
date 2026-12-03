@@ -420,8 +420,8 @@ class RefmergeService:
                         relation=describe_call(call) if call is not None else "",
                     )
                 )
-        # Stable: a model's duplicate-import lead stays ahead of its column-pruning lead.
-        findings.sort(key=lambda f: (str(f.source_path), f.model_unique_id))
+        # By file, then line. Stable: on one line, a duplicate-import lead stays ahead of a column-pruning lead.
+        findings.sort(key=lambda f: (str(f.source_path), f.model_unique_id, f.line))
         return ScanReport(findings=tuple(findings))
 
     # -- check --

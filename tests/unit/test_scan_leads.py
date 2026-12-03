@@ -794,10 +794,27 @@ def test_a_select_star_import_with_a_transform_gets_both_leads(make_project):
     )
     root = make_project({"models/m.sql": body})
 
+    # In line order within the file.
     assert _summary(_scan(root)) == [
-        ("m.sql", (ReasonCode.TRANSFORM_SHARES_UPSTREAM,), FindingSeverity.INFO, ("a", "b"), 2, "ref('x')", ""),
         ("m.sql", (ReasonCode.UNUSED_IMPORT_COLUMNS,), FindingSeverity.FINDING, ("a",), 1, "ref('x')", ""),
+        ("m.sql", (ReasonCode.TRANSFORM_SHARES_UPSTREAM,), FindingSeverity.INFO, ("a", "b"), 2, "ref('x')", ""),
     ]
+
+
+def test_text_output_lists_information_after_every_lead_that_fails_the_hook(make_project):
+    transform = "with a as (select k from {{ ref('x') }})\n, b as (select distinct k from {{ ref('x') }})\nselect 1\n"
+    duplicate = "with a as (select k from {{ ref('y') }})\n, b as (select k, v from {{ ref('y') }})\nselect 1\n"
+    root = make_project({"models/a_info.sql": transform, "models/b_dup.sql": duplicate, "models/c_info.sql": transform})
+
+    result = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--fail-on", "finding")
+
+    assert result.exit_code == 2
+    assert [line.split(":")[0] for line in result.stdout.splitlines()] == [
+        "models/b_dup.sql",
+        "models/a_info.sql",
+        "models/c_info.sql",
+    ]
+    assert [" info: " in line for line in result.stdout.splitlines()] == [False, True, True]
 
 
 def test_information_never_fails_scan_and_reads_as_info(make_project):
