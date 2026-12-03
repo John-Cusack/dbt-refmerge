@@ -5,13 +5,33 @@ from pathlib import Path
 
 from dbt_refmerge.config import AppConfig
 from dbt_refmerge.domain import ReasonCode
-from dbt_refmerge.orchestrator import RefmergeService, ScanRequest, discover_model_files, project_relative_path
+from dbt_refmerge.orchestrator import (
+    RefmergeService,
+    ScanRequest,
+    _project_name,
+    discover_model_files,
+    project_relative_path,
+)
 
 DUPLICATE = (
     "with a as (\n    select\n        id,\n        customer_id\n    from {{ ref('stg') }}\n),\n"
     "b as (\n    select\n        id,\n        amount\n    from {{ ref('stg') }}\n)\n"
     "select a.customer_id, b.amount from a join b using (id)\n"
 )
+
+
+def test_project_name_reads_yaml_variant_when_yml_is_absent(tmp_path):
+    (tmp_path / "dbt_project.yaml").write_text("name: sample_project\n")
+
+    assert _project_name(tmp_path) == "sample_project"
+
+
+def test_project_name_returns_none_for_invalid_yaml_or_missing_files(tmp_path):
+    (tmp_path / "dbt_project.yml").write_text("name: [unterminated\n")
+    assert _project_name(tmp_path) is None
+
+    (tmp_path / "dbt_project.yml").unlink()
+    assert _project_name(tmp_path) is None
 
 
 def test_discover_model_files_uses_model_paths_relative_to_the_project(tmp_path):
