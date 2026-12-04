@@ -1,3 +1,46 @@
+# Unreleased
+The `scan` JSON stays at `schema_version` "1".
+
+New reason code:
+- `DUPLICATE_CTE_NAME` (information, and a `check` refusal): two CTEs in one model share a name. It used to be
+  reported as `UNSUPPORTED_IMPORT_SHAPE` with no CTE names. The `scan` lead names the repeated CTE in
+  `cte_names` and gives both lines in `detail`, such as `CTE a is defined twice, on lines 1 and 2`.
+
+Duplicate imports are decided once per relation:
+- `scan` and column pruning now read import CTEs through one import model: the relation, its alias, its
+  predicate, and the kind of each select item (a column, a column through the alias, `*`, or a computed
+  column). `scan` decides each group of imports once, after the column pruning `check` applies first.
+- Two `select *` imports of one relation that can be narrowed are one finding with the codes
+  `NEEDS_COMPILED_ANALYSIS` and `UNUSED_IMPORT_COLUMNS` (`check` narrows them, then merges them). They used to
+  get an `UNSUPPORTED_IMPORT_SHAPE` finding and an `UNUSED_IMPORT_COLUMNS` finding for the same CTEs. A
+  column-pruning lead no longer names imports that a duplicate-import lead already names.
+- Imports with a table alias (`from {{ ref('x') }} as c`, with `c.k` columns), a cast, a function call or a
+  literal column are duplicate imports, `NEEDS_COMPILED_ANALYSIS`, instead of `UNSUPPORTED_IMPORT_SHAPE`.
+  `check` can't merge them as written, so the finding's `status` is `not_eligible` and `detail` names the
+  import and the reason, such as `a computes v::date as d`; the text output says to merge them by hand.
+  `check` still refuses such a model with `UNSUPPORTED_IMPORT_SHAPE`.
+- Decision: imports that filter the relation differently and tag their rows with a literal (`'A' as kind`
+  where `t = 'a'`, `'B' as kind` where `t = 'b'`) stay a failing finding. Different predicates on plain
+  column imports already give `finding NEEDS_COMPILED_ANALYSIS`, since only the compiled SQL can compare
+  them, and an import's shape doesn't change a lead's severity on its own.
+- `UNSUPPORTED_IMPORT_SHAPE` in `scan` now means one of the imports can't be read as
+  `select <columns> from <relation> [[as] alias] [where ...]` at all (an `order by`, a time-travel clause, a
+  column list Jinja writes). Its `status` is now `not_eligible`, since `check` refuses such a model.
+
+Other changes:
+- A `ref()` inside a SQL comment (`--`, `/* */`, or the dialect's own) or a string no longer makes a CTE read
+  that relation. A commented-out join used to turn the CTE into a duplicate import.
+- A CTE whose whole body is inside a Jinja `{% if %}` block is no longer counted as an import of the relation
+  its one branch reads: that branch may transform it, and the other branches read something else. Beside an
+  import of the same relation it is information (`TRANSFORM_SHARES_UPSTREAM`), not a failing finding. A Jinja
+  `if` around a whole CTE no longer hides that CTE's joins and aggregates either. A conditional clause inside
+  an otherwise static body is still not evidence of a transformation.
+- `scan` skips models that disable themselves with a literal `{{ config(enabled=false) }}` (or `False`), which
+  dbt never builds. A computed value is still scanned. `enabled` set in `dbt_project.yml` or a properties
+  file is not read yet.
+- A select list with a Jinja tag after its last comma (`select k, {{ more_columns() }} from ...`) is no
+  longer read as the plain import `select k`.
+
 # 0.4.0 (2026-12-03)
 The `scan` JSON stays at `schema_version` "1": every change to it adds fields.
 
