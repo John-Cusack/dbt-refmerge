@@ -1,4 +1,4 @@
-# Unreleased
+# 0.4.2 (2026-12-04)
 The `scan` JSON stays at `schema_version` "1".
 
 - `scan` now skips models disabled outside the model file, as dbt does: `enabled: false` for the model in a
