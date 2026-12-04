@@ -20,15 +20,17 @@ Codes are never renamed within a JSON `schema_version`.
 **Status:** `not_run`. No supported duplicate merge or import column pruning was found. The historical code name is retained for compatibility. `--fail-on` never counts it.
 
 ### UNUSED_IMPORT_COLUMNS
-**Seen in:** `scan` findings. A direct import can select only the columns its consumers need, replacing a wildcard or removing unused explicit columns.
+**Seen in:** `scan` findings. A direct import can select only the columns its consumers need, replacing a wildcard or removing unused explicit columns. When the imports it would narrow are also duplicate imports of one relation, the code is the second one on that duplicate-import lead (after `NEEDS_COMPILED_ANALYSIS`) instead of a lead of its own: `check` narrows them and then merges them.
 **What to do:** on PostgreSQL, run `check` to verify the [column pruning](column-pruning.md), then `fix` to apply it. Other dialects support source-only `scan`.
 
 ### NEEDS_COMPILED_ANALYSIS
-**Seen in:** `scan` findings. The source has duplicate imports, but whether they can be merged depends on the compiled SQL.
-**What to do:** run `check` on the model.
+**Seen in:** `scan` findings. The source has duplicate imports, but whether they can be merged depends on the compiled SQL, for example on whether their `where` predicates match. `scan` decides this for each relation once, after the [column pruning](column-pruning.md) `check` would apply first, so two `select *` imports that can be narrowed are one lead, with `UNUSED_IMPORT_COLUMNS` as its second code.
+
+An import can still be one `check` can't merge as written: it computes a column (a cast, a function call, a literal such as `'A' as kind`), keeps a `select *` that can't be narrowed, reads the relation through an alias (`from {{ ref('x') }} as c`), or has a comment between its columns. Such a lead is still a finding, but its `status` is `not_eligible` and `detail` names the import and the reason, such as `b computes v::date as d`. The shape of an import never changes a lead's severity on its own.
+**What to do:** run `check` on the model. For a `not_eligible` lead, merge the imports by hand, or rewrite them as plain column lists and run `check`.
 
 ### TRANSFORM_SHARES_UPSTREAM
-**Seen in:** `scan` findings, as information (`"severity": "info"`), which `--fail-on finding` never counts. Two or more CTEs read the same `ref()` or `source()`, but at most one of them imports it: the others transform it, with a join, second relation, `group by` or an aggregate or window in that CTE's select list outside subqueries, `qualify`, `distinct`, `top n`, a set operation or a row limit. A nested subquery does not make the outer CTE a transformation. A subquery inside a filter doesn't make an import a transformation. That is not a duplicate import, so there is nothing to merge. `cte_names` lists every CTE that reads the relation, and `line` points at the first transformation.
+**Seen in:** `scan` findings, as information (`"severity": "info"`), which `--fail-on finding` never counts. Two or more CTEs read the same `ref()` or `source()`, but at most one of them imports it: the others transform it, with a join, second relation, `group by` or an aggregate or window in that CTE's select list outside subqueries, `qualify`, `distinct`, `top n`, a set operation or a row limit. A nested subquery does not make the outer CTE a transformation. A subquery inside a filter doesn't make an import a transformation. A CTE whose whole body is inside a Jinja `{% if %}` block isn't a static import either: one branch holds its `ref()`, and the others read something else or nothing. That is not a duplicate import, so there is nothing to merge. `cte_names` lists every CTE that reads the relation, and `line` points at the first transformation.
 **What to do:** nothing, unless the transformation could read the import CTE instead of the relation.
 
 ### SCHEMA_MISMATCH
@@ -48,15 +50,19 @@ These refusals happen before anything touches the warehouse. None of them is a m
 
 ### UNSUPPORTED_IMPORT_SHAPE
 **Status:** `unverifiable`; also seen in `scan` findings. An import CTE isn't a plain `select col, col as alias from {{ ref(...) }} [where ...]`. Common causes:
-- expressions or casts in an import of a relation another CTE also imports;
+- expressions, casts or a table alias in an import of a relation another CTE also imports;
 - `select *` expanded downstream;
 - unsupported projection formatting, such as CR-only newlines;
 - `WITH RECURSIVE`, or CTE column lists;
 - a name reserved for internal sentinels (`__r0__`).
 
-In `scan`, a finding with this code names two or more CTEs that import one relation, at least one of them in such a shape. A CTE that transforms the relation (a join, aggregate, window, `distinct` and so on) is not counted as an import, in `scan` or in `check`; see `TRANSFORM_SHARES_UPSTREAM`. A transformation beside two plain imports therefore doesn't stop `check` from merging those imports. When `scan` can't parse the model at all, the lead is information only, with the parser's message in `detail`.
+In `scan`, a finding with this code names two or more CTEs that read one relation, at least one of which `scan` can't read as an import at all: it isn't `select <columns> from <relation> [[as] alias] [where ...]`, for example because of an `order by`, a time-travel clause, or a column list that Jinja writes. An import it can read but `check` can't merge as written is a `NEEDS_COMPILED_ANALYSIS` finding instead, with the reason in `detail`. A CTE that transforms the relation (a join, aggregate, window, `distinct` and so on) is not counted as an import, in `scan` or in `check`; see `TRANSFORM_SHARES_UPSTREAM`. A transformation beside two plain imports therefore doesn't stop `check` from merging those imports. When `scan` can't parse the model at all, the lead is information only, with the parser's message in `detail`.
 
 **What to do:** merge by hand, or reshape the imports into plain column lists and run `check` again.
+
+### DUPLICATE_CTE_NAME
+**Status:** `unverifiable`; also seen in `scan` findings, as information. Two CTEs in one model have the same name (outside alternative branches of a Jinja `if`; see `JINJA_BRANCH_CTE`). That is a defect in the model, often a copy-paste slip, and dbt-refmerge doesn't analyze it. In `scan`, the lead's `cte_names` holds the repeated name and `detail` gives both lines, such as `CTE a is defined twice, on lines 1 and 2`; like any model `scan` can't parse, it is reported only when the model names one relation in two literal `ref()`/`source()` calls.
+**What to do:** rename or remove one of the definitions.
 
 ### JINJA_BRANCH_CTE
 **Status:** `unverifiable`; also seen in `scan` findings, as information. A CTE is defined in two branches of one Jinja `{% if %}` block, such as `{% if is_incremental() %}` and its `{% else %}`. Only one branch is ever compiled, so this is not a duplicate CTE name, but dbt-refmerge reads the source with both branches present and doesn't analyze such a model. Loop bodies and their `{% else %}` blocks are not treated as alternatives.

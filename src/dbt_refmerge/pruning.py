@@ -283,9 +283,13 @@ def _plan(model: ParsedSourceModel, parsed: ParsedModel) -> tuple[PrunedImport, 
         if name is None or not demands[name]:
             continue
         source_cte = source_ctes[name]
-        # Only a direct literal ref()/source() import can be edited.
-        if len(tables) != 1 or tables[0].name not in model.masked.ref_calls:
-            continue
+        shape = source_cte.import_shape
+        # Only an import the source frontend reads can be edited: a wildcard alone, or plain columns it can
+        # merge as written. Scan's duplicate-import leads read the same shape, so the two never disagree.
+        if shape is None or len(tables) != 1:
+            continue  # e.g. SELECT ALL or TOP, which are not part of the projection
+        # One wildcard and nothing else in the compiled projection, so one star item in the source's.
+        assert not star or [column.kind for column in shape.columns] == ["star"]
         if not star and source_cte.ref_call is None:
             continue
         tokens = [
@@ -296,13 +300,6 @@ def _plan(model: ParsedSourceModel, parsed: ParsedModel) -> tuple[PrunedImport, 
             and model.decoded.char_to_byte[token.end] <= source_cte.body_span.end_byte
         ]
         from_index = next(i for i, token in enumerate(tokens) if token.kind == "word" and token.text.upper() == "FROM")
-        if star:
-            column_tokens = tokens[1:from_index]
-            if not (
-                column_tokens[0].text == "*"
-                or (len(column_tokens) >= 3 and [token.text for token in column_tokens[1:3]] == [".", "*"])
-            ):
-                raise _Unsupported  # SELECT ALL, TOP, etc. are not part of the projection.
         projection_span = SourceSpan(
             model.decoded.char_to_byte[tokens[1].start], model.decoded.char_to_byte[tokens[from_index - 1].end]
         )

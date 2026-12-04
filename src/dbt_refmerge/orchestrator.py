@@ -60,9 +60,11 @@ from dbt_refmerge.source import (
     decode_source,
     describe_call,
     has_unsupported_duplicate_candidates,
+    is_disabled_model,
     is_query_model,
     jinja_alternatives,
     mask_jinja,
+    merge_blocker,
     parse_source_model,
     source_sha256,
 )
@@ -263,6 +265,25 @@ def _imported_twice_in_each_alternative(
     return found or None
 
 
+def _narrowed(
+    source: bytes,
+    model: ParsedSourceModel,
+    prunings: tuple[PrunedImport, ...],
+    fold_unquoted: FoldRule,
+    dialect: str | None,
+) -> ParsedSourceModel:
+    """The model as ``check`` analyzes it: with its column pruning applied, so a ``select *`` import that can be
+    narrowed reads as the plain column list it becomes."""
+    if not prunings:
+        return model
+    try:
+        return parse_source_model(
+            apply_edits(source, tuple(p.edit for p in prunings)), fold_unquoted=fold_unquoted, dialect=dialect
+        )
+    except RefmergeError:  # pragma: no cover -- narrowing only replaces a select list with plain columns
+        return model
+
+
 def detect_source_duplicates(
     source: bytes,
     manifest: ManifestView | None,
@@ -272,13 +293,19 @@ def detect_source_duplicates(
     dialect: str | None = None,
     parsed: ParsedSourceModel | RefmergeError | None = None,
     project_name: str | None = None,
+    prunings: tuple[PrunedImport, ...] | None = None,
 ) -> Finding | None:
     """The scan lead for CTEs that read one relation, or None. ``parsed`` is ``source`` already parsed, or the
-    parser's refusal of it; without it the source is parsed here.
+    parser's refusal of it; without it the source is parsed here. ``prunings`` is the model's column pruning
+    plan; without it the plan is made here (with a dialect).
 
-    In order of precedence: imports of one relation that can't be merged as written
-    (``UNSUPPORTED_IMPORT_SHAPE``), duplicate imports (``NEEDS_COMPILED_ANALYSIS``), then, as information
-    only, transformation CTEs reading a relation another CTE reads (``TRANSFORM_SHARES_UPSTREAM``).
+    Each group of imports is decided once, as ``check`` would see it after column pruning, in order of
+    precedence: imports of one relation that scan can't read as imports (``UNSUPPORTED_IMPORT_SHAPE``),
+    duplicate imports (``NEEDS_COMPILED_ANALYSIS``), then, as information only, transformation CTEs reading a
+    relation another CTE reads (``TRANSFORM_SHARES_UPSTREAM``). Duplicate imports that ``check`` can't merge as
+    written (an expression, a wildcard it can't narrow, a from-alias) are still a finding, ``not_eligible``,
+    with the reason in ``detail``; duplicate imports that pruning narrows first also carry
+    ``UNUSED_IMPORT_COLUMNS``, and the scan's pruning lead leaves them out.
 
     A model that defines a CTE in alternative Jinja if/else branches (``JINJA_BRANCH_CTE``) is read once per
     combination of branches. A relation imported twice in every combination is a finding that carries both
@@ -360,7 +387,14 @@ def detect_source_duplicates(
             first_call, cte_names, (exc.reason_code,), first_call.span.start_byte, FindingSeverity.INFO, exc.message
         )
     model = parsed
-    groups = classify_shared_relations(model, project_name)
+    if prunings is None:
+        prunings = plan_pruning(model, dialect) if dialect is not None else ()
+    # Decided on the narrowed model, reported at the original CTEs: narrowing can move them to other lines.
+    groups = classify_shared_relations(_narrowed(source, model, prunings, fold_unquoted, dialect), project_name)
+    original = {cte.identifier.identity.value: cte for cte in model.ctes}
+
+    def at_source(ctes: tuple[SourceCTE, ...]) -> tuple[SourceCTE, ...]:
+        return tuple(original[cte.identifier.identity.value] for cte in ctes)
 
     def relation_of(ctes: tuple[SourceCTE, ...]) -> RefCall:
         call = cte_relation(model, ctes[0])
@@ -368,17 +402,31 @@ def detect_source_duplicates(
         return call
 
     if groups.unsupported:
-        imports = groups.unsupported[0]
+        imports = at_source(groups.unsupported[0])
         return lead(
-            relation_of(imports), names(imports), (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,), imports[0].cte_span.start_byte
+            relation_of(imports),
+            names(imports),
+            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+            imports[0].cte_span.start_byte,
+            status=FindingStatus.NOT_ELIGIBLE,  # check refuses the model
         )
     if groups.duplicates:
-        imports = groups.duplicates[0]
+        blocker = merge_blocker(groups.duplicates[0])
+        imports = at_source(groups.duplicates[0])
+        pruned = {pruning.cte_identity for pruning in prunings}
+        narrowed = blocker is None and any(cte.identifier.identity.value in pruned for cte in imports)
         return lead(
-            relation_of(imports), names(imports), (ReasonCode.NEEDS_COMPILED_ANALYSIS,), imports[0].cte_span.start_byte
+            relation_of(imports),
+            names(imports),
+            (ReasonCode.NEEDS_COMPILED_ANALYSIS, ReasonCode.UNUSED_IMPORT_COLUMNS)
+            if narrowed
+            else (ReasonCode.NEEDS_COMPILED_ANALYSIS,),
+            imports[0].cte_span.start_byte,
+            detail=blocker or "",
+            status=FindingStatus.NEEDS_COMPILED_ANALYSIS if blocker is None else FindingStatus.NOT_ELIGIBLE,
         )
     if groups.transforms:
-        group, transforms = groups.transforms[0]
+        group, transforms = at_source(groups.transforms[0][0]), at_source(groups.transforms[0][1])
         return lead(
             relation_of(group),
             names(group),
@@ -388,6 +436,70 @@ def detect_source_duplicates(
             status=FindingStatus.NOT_ELIGIBLE,  # nothing to merge
         )
     return None
+
+
+def scan_model(
+    source: bytes,
+    manifest: ManifestView | None,
+    model_uid: str,
+    source_path: Path,
+    fold_unquoted: FoldRule,
+    dialect: str,
+    project_name: str | None = None,
+) -> list[Finding]:
+    """``scan``'s leads for one model: at most one for CTEs that read one relation (``detect_source_duplicates``),
+    then at most one for narrowing the imports that lead doesn't already name.
+
+    A model that disables itself with a literal ``config(enabled=false)`` has none, and neither does one whose SQL
+    isn't a query.
+    """
+    if is_disabled_model(source):
+        return []  # dbt never builds it, so nothing in it can be acted on
+    parsed: ParsedSourceModel | RefmergeError
+    try:
+        parsed = parse_source_model(source, fold_unquoted=fold_unquoted, dialect=dialect)
+    except RefmergeError as exc:
+        if not is_query_model(source, dialect):
+            return []  # e.g. a semantic view: DDL, not a query, so there are no imports to read
+        parsed = exc
+    prunings = () if isinstance(parsed, RefmergeError) else plan_pruning(parsed, dialect)
+    finding = detect_source_duplicates(
+        source, manifest, model_uid, source_path, fold_unquoted, dialect, parsed, project_name, prunings
+    )
+    findings = [] if finding is None else [finding]
+    if isinstance(parsed, RefmergeError):
+        return findings
+    # A duplicate-import lead already covers its imports' pruning: one lead per group of imports.
+    covered = (
+        set(finding.cte_names)
+        if finding is not None and ReasonCode.TRANSFORM_SHARES_UPSTREAM not in finding.reason_codes
+        else set()
+    )
+    kept = [
+        p
+        for p in prunings
+        if not any(
+            c.identifier.identity.value == p.cte_identity and c.identifier.source_text in covered for c in parsed.ctes
+        )
+    ]
+    if kept:
+        pruned_names = {pruning.cte_identity for pruning in kept}
+        pruned = [cte for cte in parsed.ctes if cte.identifier.identity.value in pruned_names]
+        call = cte_relation(parsed, pruned[0])
+        assert call is not None  # pruning edits only an import the source frontend reads
+        findings.append(
+            Finding(
+                model_unique_id=model_uid,
+                source_path=source_path,
+                upstream_unique_id=_resolve_upstream(manifest, model_uid, call),
+                cte_names=tuple(cte.identifier.source_text for cte in pruned),
+                status=FindingStatus.NEEDS_COMPILED_ANALYSIS,
+                reason_codes=(ReasonCode.UNUSED_IMPORT_COLUMNS,),
+                line=_line_of(source, min(p.edit.span.start_byte for p in kept)),
+                relation=describe_call(call),
+            )
+        )
+    return findings
 
 
 class RefmergeService:
@@ -428,40 +540,11 @@ class RefmergeService:
         findings: list[Finding] = []
         dialect = spec.sqlglot_dialect
         for path in sorted(files):
-            data = path.read_bytes()
-            parsed_source: ParsedSourceModel | RefmergeError
-            try:
-                parsed_source = parse_source_model(data, fold_unquoted=spec.fold_unquoted, dialect=dialect)
-            except RefmergeError as exc:
-                parsed_source = exc
-                if not is_query_model(data, dialect):
-                    continue  # e.g. a semantic view: DDL, not a query, so there are no imports to read
             rel = path.relative_to(project_dir).as_posix()
             uid = nodes_by_path.get(rel, f"model.{path.stem}")
-            finding = detect_source_duplicates(
-                data, manifest, uid, path, spec.fold_unquoted, dialect, parsed_source, project_name
+            findings.extend(
+                scan_model(path.read_bytes(), manifest, uid, path, spec.fold_unquoted, dialect, project_name)
             )
-            if finding is not None:
-                findings.append(finding)
-            if isinstance(parsed_source, RefmergeError):
-                continue
-            prunings = plan_pruning(parsed_source, dialect)
-            if prunings:
-                pruned_names = {pruning.cte_identity for pruning in prunings}
-                pruned = [cte for cte in parsed_source.ctes if cte.identifier.identity.value in pruned_names]
-                call = cte_relation(parsed_source, pruned[0])
-                findings.append(
-                    Finding(
-                        model_unique_id=uid,
-                        source_path=path,
-                        upstream_unique_id=_resolve_upstream(manifest, uid, call) if call is not None else "",
-                        cte_names=tuple(cte.identifier.source_text for cte in pruned),
-                        status=FindingStatus.NEEDS_COMPILED_ANALYSIS,
-                        reason_codes=(ReasonCode.UNUSED_IMPORT_COLUMNS,),
-                        line=_line_of(data, prunings[0].edit.span.start_byte),
-                        relation=describe_call(call) if call is not None else "",
-                    )
-                )
         # By file, then line. Stable: on one line, a duplicate-import lead stays ahead of a column-pruning lead.
         findings.sort(key=lambda f: (str(f.source_path), f.model_unique_id, f.line))
         return ScanReport(findings=tuple(findings))

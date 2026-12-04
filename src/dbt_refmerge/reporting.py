@@ -195,6 +195,14 @@ def scan_fails(report: ScanReport, fail_on: FailOn) -> bool:
 def finding_message(finding: Finding) -> str:
     ctes = ", ".join(finding.cte_names)
     target = finding.upstream_unique_id or finding.relation or "the same relation"
+    if (
+        ReasonCode.NEEDS_COMPILED_ANALYSIS in finding.reason_codes
+        and ReasonCode.UNUSED_IMPORT_COLUMNS in finding.reason_codes
+    ):
+        return (
+            f"CTEs {ctes} import {target} and can select only needed columns; run dbt-refmerge check to prove "
+            "narrowing and merging them"
+        )
     if ReasonCode.UNUSED_IMPORT_COLUMNS in finding.reason_codes:
         return f"CTEs {ctes} can select only needed columns; verification is available on PostgreSQL only"
     if ReasonCode.TRANSFORM_SHARES_UPSTREAM in finding.reason_codes:
@@ -210,6 +218,10 @@ def finding_message(finding: Finding) -> str:
         )
     if ReasonCode.UNSUPPORTED_IMPORT_SHAPE in finding.reason_codes:
         return f"CTEs {ctes} import {target} in a shape dbt-refmerge cannot merge; merge them by hand"
+    if finding.detail:
+        return (
+            f"CTEs {ctes} import {target}, but check can't merge them as written ({finding.detail}); merge them by hand"
+        )
     return f"CTEs {ctes} import {target}; run dbt-refmerge check to prove a merge"
 
 
@@ -249,7 +261,10 @@ def render_github_scan(report: ScanReport, *, base_dir: Path) -> str:
 
 
 def _finding_title(finding: Finding) -> str:
-    if ReasonCode.UNUSED_IMPORT_COLUMNS in finding.reason_codes:
+    if (
+        ReasonCode.UNUSED_IMPORT_COLUMNS in finding.reason_codes
+        and ReasonCode.NEEDS_COMPILED_ANALYSIS not in finding.reason_codes
+    ):
         return "dbt-refmerge: unused import columns"
     if ReasonCode.TRANSFORM_SHARES_UPSTREAM in finding.reason_codes:
         return "dbt-refmerge: shared upstream"

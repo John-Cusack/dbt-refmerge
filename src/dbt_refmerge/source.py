@@ -15,6 +15,8 @@ from dbt_refmerge.adapters import FoldRule, fold_identity
 from dbt_refmerge.domain import (
     Identifier,
     IdentifierIdentity,
+    ImportColumn,
+    ImportShape,
     JinjaSpan,
     Projection,
     ReasonCode,
@@ -512,7 +514,12 @@ def parse_source_model(
                     f"CTE {name.text} is defined in alternative branches of a Jinja if block",
                     cte_names=(name.text,),
                 )
-            raise SourceParseError(ReasonCode.UNSUPPORTED_IMPORT_SHAPE, "duplicate CTE name")
+            first_line, second_line = (decoded.text.count("\n", 0, tok.start) + 1 for tok in (first, name))
+            raise SourceParseError(
+                ReasonCode.DUPLICATE_CTE_NAME,
+                f"CTE {name.text} is defined twice, on lines {first_line} and {second_line}",
+                cte_names=(name.text,),
+            )
         seen_identities[ident.identity.value] = name
         if not (_is_word(sig, pos + 1, "AS") and _is_punct(sig, pos + 2, "(")):
             raise SourceParseError(
@@ -720,6 +727,46 @@ _CLAUSES_AFTER_WHERE: tuple[tuple[str, ...], ...] = (
 
 # Column shapes by which tokens are the keyword AS: `col`, `col alias`, `col AS alias`.
 _COLUMN_SHAPES = ([False], [False, False], [False, True, False])
+# Words that read as identifiers but are literal values, so a select item made of one is derived.
+_LITERAL_WORDS = frozenset({"NULL", "TRUE", "FALSE"})
+
+
+def _identifier(token: Token, fold_unquoted: FoldRule) -> Identifier:
+    return make_identifier(token.text, token.kind == "string", fold_unquoted)
+
+
+def _snippet(text: str, limit: int = 40) -> str:
+    """``text`` on one line, cut to ``limit`` characters, for a lead's detail."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 3] + "..."
+
+
+def _import_column(
+    decoded: DecodedSource, part: list[Token], alias: Identifier | None, fold_unquoted: FoldRule
+) -> ImportColumn | None:
+    """The kind and output name of one select-list item of an import, or None when it can't be read: an empty
+    item or one that starts with ``AS``, which is what an item spelled by a Jinja expression leaves behind."""
+    if not part or _is_word(part, 0, "AS"):
+        return None
+    span = byte_span_of(decoded, part[0].start, part[-1].end)
+    as_flags = [_is_word(part, k, "AS") for k in range(len(part))]
+    named = _identity_for_token(part[-1], fold_unquoted) is not None
+    output = _identifier(part[-1], fold_unquoted) if named and len(part) >= 2 and as_flags[-2] else None
+    if _is_punct(part, 0, "*") or (_is_punct(part, 1, ".") and _is_punct(part, 2, "*")):
+        return ImportColumn(kind="star", span=span, output=None)
+    qualifier = _identity_for_token(part[0], fold_unquoted) if _is_punct(part, 1, ".") else None
+    column = part[2:] if qualifier is not None else part
+    readable = (
+        bool(column)
+        and all(_identity_for_token(t, fold_unquoted) is not None for t in column)
+        and not (column[0].kind == "word" and column[0].text.upper() in _LITERAL_WORDS)
+    )
+    if readable and [_is_word(column, k, "AS") for k in range(len(column))] in _COLUMN_SHAPES:
+        if qualifier is None:
+            return ImportColumn(kind="column", span=span, output=_identifier(column[-1], fold_unquoted))
+        if alias is not None and qualifier == alias.identity.value:
+            return ImportColumn(kind="qualified", span=span, output=_identifier(column[-1], fold_unquoted))
+    return ImportColumn(kind="derived", span=span, output=output)
 
 
 def _parse_import_body(
@@ -734,7 +781,12 @@ def _parse_import_body(
     separator_span: SourceSpan | None,
     fold_unquoted: FoldRule,
 ) -> SourceCTE:
-    """Parse `SELECT columns FROM <literal ref> [WHERE predicate]`; anything else has ref_call None."""
+    """Read `SELECT columns FROM <literal ref> [[AS] alias] [WHERE predicate]` into the CTE's import shape.
+
+    Anything else has no import shape. ``ref_call`` and ``projections`` are set only when the shape has no
+    blocker: every column a bare `col`, `col alias` or `col AS alias`, no from-alias, and no comment that
+    can't move with a column.
+    """
     body_start, body_end = body_char_range
     body_span = byte_span_of(decoded, body_start, body_end)
     in_body = [t for t in tokens if body_start <= t.start and t.end <= body_end]
@@ -750,18 +802,40 @@ def _parse_import_body(
         projections=(),
         predicate_source_span=None,
     )
-    # The first FROM at any depth: one inside parens implies a paren in the column list, which no
-    # column shape allows, so it never needs to be told apart from the top-level FROM.
-    from_idx = next((idx for idx, t in enumerate(sig) if t.kind == "word" and t.text.upper() == "FROM"), 0)
+    # The first FROM outside parentheses: `extract(year from d)` is a derived column.
+    from_idx, depth = 0, 0
+    for idx, t in enumerate(sig):
+        depth += _is_punct(sig, idx, "(") - _is_punct(sig, idx, ")")
+        if depth == 0 and t.kind == "word" and t.text.upper() == "FROM":
+            from_idx = idx
+            break
     columns = sig[1:from_idx]
-    ref_call = masked.ref_calls.get(sig[from_idx + 1].text) if from_idx and from_idx + 1 < len(sig) else None
-    predicate_words = [t.text.upper() if t.kind == "word" else "" for t in sig[from_idx + 3 :]]
+    relation_token = sig[from_idx + 1] if from_idx and from_idx + 1 < len(sig) else None
+    ref_call = masked.ref_calls.get(relation_token.text) if relation_token and relation_token.kind == "word" else None
+    # `select top 10 *`, `select distinct`, `select all`, BigQuery's `select as struct`: not a column list.
+    top_n = _is_word(columns, 0, "TOP") and len(columns) > 1 and (columns[1].text == "(" or columns[1].text.isdigit())
     if (
         ref_call is None
         or not _is_word(sig, 0, "SELECT")
-        or _is_word(columns, 0, "DISTINCT")
-        or _is_word(columns, 0, "ALL")
-        or (from_idx + 2 < len(sig) and not _is_word(sig, from_idx + 2, "WHERE"))
+        or top_n
+        or any(_is_word(columns, 0, word) for word in ("DISTINCT", "ALL", "AS"))
+    ):
+        return not_an_import
+    rest = sig[from_idx + 2 :]
+    alias: Identifier | None = None
+    alias_token = (rest[1] if len(rest) > 1 else None) if _is_word(rest, 0, "AS") else rest[0] if rest else None
+    if (
+        alias_token is not None
+        and not (alias_token is rest[0] and alias_token.kind == "word" and alias_token.text.upper() in _ALIAS_STOPPERS)
+        and _identity_for_token(alias_token, fold_unquoted) is not None
+    ):
+        alias = _identifier(alias_token, fold_unquoted)
+        rest = rest[rest.index(alias_token) + 1 :]
+    elif _is_word(rest, 0, "AS"):
+        return not_an_import
+    predicate_words = [t.text.upper() if t.kind == "word" else "" for t in rest[1:]]
+    if rest and (
+        not _is_word(rest, 0, "WHERE")
         or any(
             tuple(predicate_words[k : k + len(clause)]) == clause
             for k in range(len(predicate_words))
@@ -770,48 +844,66 @@ def _parse_import_body(
     ):
         return not_an_import
     parts: list[list[Token]] = [[]]
+    depth = 0
     for t in columns:
-        if t.kind == "punct" and t.text == ",":
+        depth += _is_punct([t], 0, "(") - _is_punct([t], 0, ")")
+        if depth == 0 and _is_punct([t], 0, ","):
             parts.append([])
         else:
             parts[-1].append(t)
     if len(parts) > 1 and not parts[-1]:
-        parts.pop()  # trailing comma before FROM (BigQuery style)
-    comments = [
-        t for t in in_body if t.kind == "comment" and columns and columns[0].start <= t.start <= columns[-1].end
-    ]
-    projections: list[Projection] = []
-    for part in parts:
-        if (
-            any(_identity_for_token(t, fold_unquoted) is None for t in part)
-            or [_is_word(part, k, "AS") for k in range(len(part))] not in _COLUMN_SHAPES
-        ):
+        # A trailing comma before FROM (BigQuery style), unless a Jinja tag after it may spell a column.
+        comma, from_byte = decoded.char_to_byte[columns[-1].start], decoded.char_to_byte[sig[from_idx].start]
+        if any(j.kind != "comment" and comma < j.span.start_byte < from_byte for j in masked.jinja_spans):
             return not_an_import
+        parts.pop()
+    items = [_import_column(decoded, part, alias, fold_unquoted) for part in parts]
+    if not columns or any(item is None for item in items):
+        return not_an_import
+    import_columns = tuple(item for item in items if item is not None)
+    comments = [t for t in in_body if t.kind == "comment" and columns[0].start <= t.start <= columns[-1].end]
+    projections: list[Projection] = []
+    for part, item in zip(parts, import_columns, strict=True):
+        if item.kind != "column":
+            continue
         column, output = part[0], part[-1]
         projections.append(
             Projection(
-                upstream_identifier=make_identifier(column.text, column.kind == "string", fold_unquoted),
-                output_identifier=make_identifier(output.text, output.kind == "string", fold_unquoted),
-                span=byte_span_of(decoded, part[0].start, part[-1].end),
+                upstream_identifier=_identifier(column, fold_unquoted),
+                output_identifier=_identifier(output, fold_unquoted),
+                span=item.span,
                 attached_comment_spans=tuple(
                     byte_span_of(decoded, c.start, c.end) for c in comments if part[0].start <= c.start <= part[-1].end
                 ),
             )
         )
-    if sum(len(p.attached_comment_spans) for p in projections) != len(comments):
-        return not_an_import  # a comment between columns cannot move with either one
+    derived = next((item for item in import_columns if item.kind == "derived"), None)
+    blocker = (
+        "computes " + _snippet(decoded.original_bytes[derived.span.start_byte : derived.span.end_byte].decode())
+        if derived is not None
+        else "selects *"
+        if any(item.kind == "star" for item in import_columns)
+        else f"reads its relation through the alias {alias.source_text}"
+        if alias is not None
+        else "has a comment between its columns"
+        if sum(len(p.attached_comment_spans) for p in projections) != len(comments)
+        else None
+    )
+    predicate_span = byte_span_of(decoded, rest[0].start, rest[-1].end) if rest else None
+    shape = ImportShape(
+        relation=ref_call, alias=alias, columns=import_columns, predicate_span=predicate_span, blocker=blocker
+    )
     return SourceCTE(
         identifier=ident,
         ordinal=ordinal,
         cte_span=cte_span,
         body_span=body_span,
-        select_list_span=byte_span_of(decoded, columns[0].start, columns[-1].end),
+        select_list_span=byte_span_of(decoded, columns[0].start, columns[-1].end) if blocker is None else body_span,
         separator_span=separator_span,
-        ref_call=ref_call,
-        projections=tuple(projections),
-        predicate_source_span=(
-            byte_span_of(decoded, sig[from_idx + 2].start, sig[-1].end) if from_idx + 2 < len(sig) else None
-        ),
+        ref_call=ref_call if blocker is None else None,
+        projections=tuple(projections) if blocker is None else (),
+        predicate_source_span=predicate_span if blocker is None else None,
+        import_shape=shape,
     )
 
 
@@ -1008,13 +1100,20 @@ def source_sha256(data: bytes) -> str:
 
 
 def cte_relation(model: ParsedSourceModel, cte: SourceCTE) -> RefCall | None:
-    """The relation a CTE reads: its import's ref, or else the one literal call in its body (None if not one)."""
-    if cte.ref_call is not None:
-        return cte.ref_call
+    """The relation a CTE reads: its import's ref, or else the one literal call in its body (None if not one).
+
+    Only a call that is SQL counts: dbt renders a ``ref()`` inside a SQL comment or string literal, but the
+    CTE reads nothing through it.
+    """
+    if cte.import_shape is not None:
+        return cte.import_shape.relation
+    char_to_byte = model.decoded.char_to_byte
     contained = [
-        call
-        for call in model.masked.ref_calls.values()
-        if cte.body_span.start_byte <= call.span.start_byte and call.span.end_byte <= cte.body_span.end_byte
+        model.masked.ref_calls[token.text]
+        for token in model.tokens
+        if token.kind == "word"
+        and token.text in model.masked.ref_calls
+        and cte.body_span.start_byte <= char_to_byte[token.start] < cte.body_span.end_byte
     ]
     return contained[0] if len(contained) == 1 else None
 
@@ -1110,22 +1209,21 @@ _AGGREGATE_FUNCTIONS = frozenset(
 
 
 def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
-    """Whether a CTE transforms what it reads, so it is not an import even of the relation it reads.
+    """Whether a CTE is not an import of the relation it reads, because it transforms it.
 
     A transformation is `select distinct` or `select top n`; an aggregate call or a window (`over`) in the
     select list outside a subquery; or, outside a Jinja ``if`` block at the top level after FROM, a join, a
     second relation, `group by`, `having`, `qualify`, a set operation or a row limit. Transform evidence inside
-    Jinja ``if`` blocks does not count. A supported import never is one. Anything else, such as a filtered,
-    aliased or cast import, `select *`, or a subquery in a filter, counts as an import written in a shape
-    dbt-refmerge cannot merge, which keeps a duplicate fail closed.
+    a Jinja ``if`` block opened in the CTE's body does not count, so a conditional clause in an otherwise
+    static body is not evidence; a block around the whole CTE doesn't make its body conditional. A body that
+    is entirely inside ``if`` blocks is read by branch: one branch holds the body's one literal call, so either
+    that branch transforms the relation or the other branches read something else (or nothing), and either way
+    the CTE is not a static import of it. Otherwise an import mergeable as written never is a transformation.
+    Anything else, such as a filtered, aliased or cast import, `select *`, or a subquery in a filter, counts as an
+    import.
     """
-    if cte.ref_call is not None:
-        return False
-    body = [
-        t
-        for t in _significant(model.tokens)
-        if cte.body_span.start_byte <= model.decoded.char_to_byte[t.start] < cte.body_span.end_byte
-    ]
+    body_start, body_end = cte.body_span.start_byte, cte.body_span.end_byte
+    body = [t for t in _significant(model.tokens) if body_start <= model.decoded.char_to_byte[t.start] < body_end]
     words = [t.text.upper() if t.kind == "word" else "" for t in body]
     depths: list[int] = []
     depth = 0
@@ -1136,18 +1234,25 @@ def is_transform_cte(model: ParsedSourceModel, cte: SourceCTE) -> bool:
     from_idx = next((idx for idx, word in enumerate(words) if word == "FROM" and depths[idx] == 0), len(body))
     select_list = range(1, from_idx)
     conditional_ranges: list[tuple[int, int]] = []
-    open_ifs: list[int] = []
+    open_ifs: list[tuple[int, int]] = []  # (opening tag's start, its end)
     for jinja in model.masked.jinja_spans:
         if jinja.kind != "statement":
             continue
         if re.match(rb"\{%[-+]?\s*if\b", jinja.text):
-            open_ifs.append(jinja.span.end_byte)
+            open_ifs.append((jinja.span.start_byte, jinja.span.end_byte))
         elif re.match(rb"\{%[-+]?\s*endif\b", jinja.text):  # a stray endif makes nothing conditional
-            conditional_ranges.append((open_ifs.pop() if open_ifs else jinja.span.start_byte, jinja.span.start_byte))
+            opened_at, start = open_ifs.pop() if open_ifs else (jinja.span.start_byte, jinja.span.start_byte)
+            if opened_at >= body_start:
+                conditional_ranges.append((start, jinja.span.start_byte))
 
     def inside_conditional(idx: int) -> bool:
         token_byte = model.decoded.char_to_byte[body[idx].start]
         return any(start <= token_byte < end for start, end in conditional_ranges)
+
+    if body and all(inside_conditional(idx) for idx in range(len(body))):
+        return True
+    if cte.ref_call is not None:
+        return False
 
     # `select top 10` / `select top (n)`, but not a column named `top`.
     top_n = _is_word(body, 1, "TOP") and len(body) > 2 and (body[2].text == "(" or body[2].text.isdigit())
@@ -1182,9 +1287,10 @@ class SharedRelations:
     """The CTEs that read one literal relation, split the way scan reports them and check acts on them.
 
     Within each group, transformations of the relation (``is_transform_cte``) are not imports of it.
-    ``unsupported`` holds the imports of a relation imported two or more times when one of them is written in
-    a shape dbt-refmerge cannot merge; ``duplicates`` the imports when all are supported; ``transforms`` the
-    groups with fewer than two imports, each with its transformations. Every list is in source order.
+    ``unsupported`` holds the imports of a relation imported two or more times when the source frontend can't
+    read one of them as an import (it has no ``import_shape``); ``duplicates`` the imports when it reads them
+    all, whether or not ``check`` can merge them as written (see ``merge_blocker``); ``transforms`` the groups
+    with fewer than two imports, each with its transformations. Every list is in source order.
     """
 
     unsupported: tuple[tuple[SourceCTE, ...], ...]
@@ -1201,11 +1307,19 @@ def classify_shared_relations(model: ParsedSourceModel, project_name: str | None
         imports = tuple(cte for cte in group if not is_transform_cte(model, cte))
         if len(imports) < 2:
             transforms.append((group, tuple(cte for cte in group if cte not in imports)))
-        elif all(cte.ref_call is not None for cte in imports):
+        elif all(cte.import_shape is not None for cte in imports):
             duplicates.append(imports)
         else:
             unsupported.append(imports)
     return SharedRelations(tuple(unsupported), tuple(duplicates), tuple(transforms))
+
+
+def merge_blocker(imports: tuple[SourceCTE, ...]) -> str | None:
+    """Why ``check`` can't merge these imports as written, naming the first import in the way; None if it can."""
+    for cte in imports:
+        if cte.import_shape is not None and cte.import_shape.blocker is not None:
+            return f"{cte.identifier.source_text} {cte.import_shape.blocker}"
+    return None
 
 
 def has_unsupported_duplicate_candidates(model: ParsedSourceModel) -> bool:
@@ -1216,7 +1330,8 @@ def has_unsupported_duplicate_candidates(model: ParsedSourceModel) -> bool:
     though no rewrite occurs. A transformation of the relation is not an import of it, so it neither counts
     here nor blocks merging the imports beside it. Dynamic Jinja is not treated as evidence.
     """
-    return bool(classify_shared_relations(model).unsupported)
+    groups = classify_shared_relations(model)
+    return bool(groups.unsupported) or any(merge_blocker(imports) is not None for imports in groups.duplicates)
 
 
 _QUERY_STARTS = frozenset({"WITH", "SELECT", "FROM", "VALUES"})
@@ -1256,6 +1371,60 @@ def is_query_model(data: bytes, dialect: str | None = None) -> bool:
         and not _CONFIG_CALL.match(jinja.text)
         for jinja in masked.jinja_spans
     )
+
+
+_IF_FOR_TAG = re.compile(rb"\{%[-+]?\s*(if|for|endif|endfor)\b")
+
+
+def _sets_enabled_false(tag: bytes) -> bool:
+    """Whether a ``{{ config(...) }}`` tag sets ``enabled`` to the literal ``false``/``False``: as a keyword, in
+    a dict passed as its one argument, or in a ``**{...}`` dict."""
+    try:
+        template = _JINJA_ENV.parse(tag.decode("utf-8"))
+    except Exception:
+        return False
+    output = template.body[0]
+    assert isinstance(output, _jnodes.Output)  # the tag is one {{ }}
+    call = output.nodes[0]
+    if not (isinstance(call, _jnodes.Call) and isinstance(call.node, _jnodes.Name)):  # `{{ config(...) ~ '' }}`
+        return False
+    settings: list[tuple[object, _jnodes.Node]] = [(kw.key, kw.value) for kw in call.kwargs]
+    for mapping in (*call.args[:1], call.dyn_kwargs):
+        if isinstance(mapping, _jnodes.Dict):
+            settings.extend(
+                (pair.key.value, pair.value) for pair in mapping.items if isinstance(pair.key, _jnodes.Const)
+            )
+    return any(
+        key == "enabled" and isinstance(value, _jnodes.Const) and value.value is False for key, value in settings
+    )
+
+
+def is_disabled_model(data: bytes) -> bool:
+    """Whether the model disables itself with a literal ``{{ config(enabled=false) }}``, so dbt never builds it.
+
+    Only a ``config()`` call outside every Jinja ``if``/``for`` block, ``{% set %}`` block, macro and call body
+    counts, and only with the literal ``false`` (or ``False``): a value Jinja computes may be true when the
+    model compiles. ``enabled`` set in ``dbt_project.yml`` or a properties file isn't read.
+    """
+    try:
+        masked = mask_jinja(decode_source(data), reject_sentinel_names=False)
+    except SourceParseError:
+        return False
+    hidden = _non_output_ranges(masked)
+    depth = 0
+    for jinja in masked.jinja_spans:
+        tag = _IF_FOR_TAG.match(jinja.text) if jinja.kind == "statement" else None
+        if tag is not None:
+            depth += 1 if tag.group(1) in (b"if", b"for") else -1
+        elif (
+            depth == 0
+            and jinja.kind == "expression"
+            and _CONFIG_CALL.match(jinja.text)
+            and not any(start <= jinja.span.start_byte < end for start, end in hidden)
+            and _sets_enabled_false(jinja.text)
+        ):
+            return True
+    return False
 
 
 def describe_call(call: RefCall) -> str:

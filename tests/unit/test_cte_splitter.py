@@ -185,8 +185,6 @@ def test_source_without_with_has_no_ctes(sql):
     [
         "with recursive a as (select 1) select 1",
         "with a as (select 1), recursive b as (select 1) select 1",
-        "with a as (select 1), A as (select 1) select 1",
-        'with "a" as (select 1), a as (select 1) select 1',
         "with a x as (select 1) select 1",
         "with a (x) as (select 1) select 1",
         "with a as not materialized (select 1) select 1",
@@ -200,8 +198,6 @@ def test_source_without_with_has_no_ctes(sql):
     ids=[
         "recursive",
         "recursive-after-comma",
-        "duplicate-folded",
-        "duplicate-quoted",
         "name-then-word",
         "column-list",
         "not-materialized",
@@ -217,6 +213,25 @@ def test_cte_list_syntax_refusals(sql):
     with pytest.raises(SourceParseError) as exc_info:
         parse_source_model(_src(sql))
     assert exc_info.value.reason_code is ReasonCode.UNSUPPORTED_IMPORT_SHAPE
+
+
+@pytest.mark.parametrize(
+    ("sql", "name"),
+    [
+        ("with a as (select 1),\nA as (select 1) select 1", "A"),
+        ('with "a" as (select 1),\na as (select 1) select 1', "a"),
+    ],
+    ids=["folded", "quoted"],
+)
+def test_a_duplicate_cte_name_is_its_own_refusal_naming_the_cte_and_both_lines(sql, name):
+    with pytest.raises(SourceParseError) as exc_info:
+        parse_source_model(_src(sql))
+
+    assert (exc_info.value.reason_code, exc_info.value.cte_names, exc_info.value.message) == (
+        ReasonCode.DUPLICATE_CTE_NAME,
+        (name,),
+        f"CTE {name} is defined twice, on lines 1 and 2",
+    )
 
 
 @pytest.mark.parametrize(

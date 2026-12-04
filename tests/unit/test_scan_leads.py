@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from dbt_refmerge.analyze import FindingSeverity
+from dbt_refmerge.analyze import FindingSeverity, FindingStatus
 from dbt_refmerge.cli import app
 from dbt_refmerge.config import AppConfig
 from dbt_refmerge.domain import ReasonCode
@@ -253,12 +253,16 @@ def test_jinja_alternatives_are_recognized_in_every_block_form(branches):
     ],
 )
 def test_other_repeated_cte_names_stay_duplicate_cte_names(definitions):
-    with pytest.raises(SourceParseError) as exc_info:
-        parse_source_model(f"with src as (select 1)\n{definitions}\nselect 1 from base".encode())
+    source = f"with src as (select 1)\n{definitions}\nselect 1 from base"
+    first, second = [number for number, line in enumerate(source.splitlines(), 1) if "base as" in line]
 
-    assert (exc_info.value.reason_code, exc_info.value.message) == (
-        ReasonCode.UNSUPPORTED_IMPORT_SHAPE,
-        "duplicate CTE name",
+    with pytest.raises(SourceParseError) as exc_info:
+        parse_source_model(source.encode())
+
+    assert (exc_info.value.reason_code, exc_info.value.cte_names, exc_info.value.message) == (
+        ReasonCode.DUPLICATE_CTE_NAME,
+        ("base",),
+        f"CTE base is defined twice, on lines {first} and {second}",
     )
 
 
@@ -299,7 +303,7 @@ def test_scan_reads_each_jinja_alternative_and_reports_an_import_repeated_in_eve
         (
             # `src` selects *, a shape that can't be merged, beside `lookup` in both renderings.
             "twice.sql",
-            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE, ReasonCode.JINJA_BRANCH_CTE),
+            (ReasonCode.NEEDS_COMPILED_ANALYSIS, ReasonCode.JINJA_BRANCH_CTE),
             FindingSeverity.FINDING,
             ("src", "lookup"),
             1,
@@ -349,11 +353,12 @@ def test_an_import_repeated_inside_every_branch_names_each_definition_once(make_
     )
     root = make_project({"models/m.sql": model})
 
-    # One rendering can't be merged as written (the cast), so the lead fails closed.
+    # Every rendering imports events twice. check never rewrites a model with a CTE in alternative branches, so
+    # the lead says to merge them by hand whatever their shape (here, a cast in one rendering).
     assert _summary(_scan(root)) == [
         (
             "m.sql",
-            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE, ReasonCode.JINJA_BRANCH_CTE),
+            (ReasonCode.NEEDS_COMPILED_ANALYSIS, ReasonCode.JINJA_BRANCH_CTE),
             FindingSeverity.FINDING,
             ("base", "amounts"),
             3,
@@ -559,18 +564,18 @@ _SUMMARY = ", summary as (select customer_id, count(*) as n from {{ ref('stg_ord
     [
         ("select order_id, amount from {{ ref('stg_orders') }} where status = 'paid'", "NEEDS_COMPILED_ANALYSIS"),
         ("select order_id from {{ ref('stg_orders') }}", "NEEDS_COMPILED_ANALYSIS"),
-        ("select * from {{ ref('stg_orders') }} where status = 'paid'", "UNSUPPORTED_IMPORT_SHAPE"),
+        ("select * from {{ ref('stg_orders') }} where status = 'paid'", "NEEDS_COMPILED_ANALYSIS"),
         (
             "select * from {{ ref('stg_orders') }} where updated_at > (select max(updated_at) from {{ this }})",
-            "UNSUPPORTED_IMPORT_SHAPE",
+            "NEEDS_COMPILED_ANALYSIS",
         ),
         (
             "select * from {{ ref('stg_orders') }} where customer_id in (select distinct k from {{ var('t') }})",
-            "UNSUPPORTED_IMPORT_SHAPE",
+            "NEEDS_COMPILED_ANALYSIS",
         ),
-        ("select o.order_id from {{ ref('stg_orders') }} as o where o.amount > 0", "UNSUPPORTED_IMPORT_SHAPE"),
-        ("select order_id, amount::number(18, 2) as amount from {{ ref('stg_orders') }}", "UNSUPPORTED_IMPORT_SHAPE"),
-        ("select cast(amount as int) as amount, top from {{ ref('stg_orders') }}", "UNSUPPORTED_IMPORT_SHAPE"),
+        ("select o.order_id from {{ ref('stg_orders') }} as o where o.amount > 0", "NEEDS_COMPILED_ANALYSIS"),
+        ("select order_id, amount::number(18, 2) as amount from {{ ref('stg_orders') }}", "NEEDS_COMPILED_ANALYSIS"),
+        ("select cast(amount as int) as amount, top from {{ ref('stg_orders') }}", "NEEDS_COMPILED_ANALYSIS"),
         ("select * exclude (secret) from {{ ref('stg_orders') }} order by order_id", "UNSUPPORTED_IMPORT_SHAPE"),
     ],
     ids=[
@@ -610,7 +615,7 @@ def test_scalar_subquery_aggregate_does_not_hide_duplicate_import():
 
     assert finding is not None
     assert (finding.reason_codes, finding.severity, finding.cte_names) == (
-        (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+        (ReasonCode.NEEDS_COMPILED_ANALYSIS,),
         FindingSeverity.FINDING,
         ("a", "b"),
     )
@@ -664,7 +669,7 @@ def test_incremental_scalar_aggregate_does_not_hide_duplicate_import():
 
     assert finding is not None
     assert (finding.reason_codes, finding.severity, finding.cte_names) == (
-        (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+        (ReasonCode.NEEDS_COMPILED_ANALYSIS,),
         FindingSeverity.FINDING,
         ("a", "b"),
     )
@@ -769,27 +774,46 @@ def test_two_transforms_over_one_relation_are_information_too():
 
 
 @pytest.mark.parametrize(
-    "unsupported_import",
+    ("unmergeable_import", "detail"),
     [
-        "select order_id, amount::number(18, 2) as amount from {{ ref('stg_orders') }}",
-        "select order_id, upper(status) as status from {{ ref('stg_orders') }}",
-        "select o.order_id from {{ ref('stg_orders') }} as o",
-        "select * from {{ ref('stg_orders') }}",
+        (
+            "select order_id, amount::number(18, 2) as amount from {{ ref('stg_orders') }}",
+            "orders_again computes amount::number(18, 2) as amount",
+        ),
+        (
+            "select order_id, upper(status) as status from {{ ref('stg_orders') }}",
+            "orders_again computes upper(status) as status",
+        ),
+        (
+            "select o.order_id from {{ ref('stg_orders') }} as o",
+            "orders_again reads its relation through the alias o",
+        ),
+        ("select * from {{ ref('stg_orders') }}", "orders_again selects *"),
     ],
     ids=["cast", "function", "alias", "star"],
 )
-def test_two_imports_of_one_relation_in_an_unmergeable_shape_stay_a_failing_finding(unsupported_import):
-    raw = f"{_IMPORT}, orders_again as ({unsupported_import})\n{_FINAL}".encode()
+def test_two_imports_check_cannot_merge_as_written_stay_a_failing_finding_that_says_why(unmergeable_import, detail):
+    raw = f"{_IMPORT}, orders_again as ({unmergeable_import})\n{_FINAL}".encode()
 
     finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "upper", "snowflake")
 
     assert finding is not None
-    assert (finding.reason_codes, finding.severity, finding.cte_names, finding.line, finding.relation) == (
-        (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+    assert (
+        finding.reason_codes,
+        finding.severity,
+        finding.status,
+        finding.cte_names,
+        finding.line,
+        finding.relation,
+        finding.detail,
+    ) == (
+        (ReasonCode.NEEDS_COMPILED_ANALYSIS,),
         FindingSeverity.FINDING,
+        FindingStatus.NOT_ELIGIBLE,
         ("orders", "orders_again"),
         1,
         "ref('stg_orders')",
+        detail,
     )
 
 
@@ -805,7 +829,7 @@ def test_a_star_except_import_is_an_import_not_a_set_operation():
     finding = detect_source_duplicates(raw, None, "model.p.m", Path("m.sql"), "lower", "bigquery")
 
     assert finding is not None
-    assert (finding.reason_codes, finding.cte_names) == ((ReasonCode.UNSUPPORTED_IMPORT_SHAPE,), ("a", "b"))
+    assert (finding.reason_codes, finding.cte_names) == ((ReasonCode.NEEDS_COMPILED_ANALYSIS,), ("a", "b"))
     assert [is_transform_cte(model, cte) for cte in model.ctes] == [False, False, True]
 
 
@@ -827,7 +851,7 @@ def test_a_transform_next_to_two_plain_imports_does_not_hide_the_duplicate():
     )
 
 
-def test_an_unmergeable_duplicate_outranks_a_transform_on_another_relation():
+def test_a_duplicate_check_cannot_merge_outranks_a_transform_on_another_relation():
     raw = (
         b"with a as (select k from {{ ref('x') }})\n"
         b", a_sum as (select count(*) as n from {{ ref('x') }})\n"
@@ -840,7 +864,7 @@ def test_an_unmergeable_duplicate_outranks_a_transform_on_another_relation():
 
     assert finding is not None
     assert (finding.reason_codes, finding.cte_names, finding.relation) == (
-        (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+        (ReasonCode.NEEDS_COMPILED_ANALYSIS,),
         ("b", "b_again"),
         "ref('y')",
     )
@@ -902,7 +926,8 @@ def test_information_never_fails_scan_and_reads_as_info(make_project):
     failing = _cli("scan", "--project-dir", str(root), "--adapter", "snowflake", "--fail-on", "finding")
     assert failing.exit_code == 2
     assert failing.stdout.splitlines()[0] == (
-        "models/dup.sql:1: CTEs a, b import ref('y') in a shape dbt-refmerge cannot merge; merge them by hand"
+        "models/dup.sql:1: CTEs a, b import ref('y'), but check can't merge them as written "
+        "(b computes k::int as k); merge them by hand"
     )
 
 
@@ -965,9 +990,11 @@ def test_scan_leads_for_a_leading_comma_project(make_project):
             "ref('stg_orders')",
             "",
         ),
+        # Narrowing `orders` to the columns it's used for makes it a plain import beside `orders_dated`: one
+        # lead for the pair, and the pruning lead keeps only `customers`, which imports another relation.
         (
             "fct_orders.sql",
-            (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
+            (ReasonCode.NEEDS_COMPILED_ANALYSIS, ReasonCode.UNUSED_IMPORT_COLUMNS),
             FindingSeverity.FINDING,
             ("orders", "orders_dated"),
             3,
@@ -978,9 +1005,9 @@ def test_scan_leads_for_a_leading_comma_project(make_project):
             "fct_orders.sql",
             (ReasonCode.UNUSED_IMPORT_COLUMNS,),
             FindingSeverity.FINDING,
-            ("orders", "customers"),
-            3,
-            "ref('stg_orders')",
+            ("customers",),
+            4,
+            "ref('stg_customers')",
             "",
         ),
     ]

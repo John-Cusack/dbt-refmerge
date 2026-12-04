@@ -297,9 +297,10 @@ _FINAL = (
             (ReasonCode.NO_DUPLICATE_IMPORT,),
         ),
         (
-            # Imports written in a shape dbt-refmerge can't merge stay refused, in both commands.
+            # Imports check can't merge as written (a cast) stay refused: scan names them as duplicates it says
+            # to merge by hand, and check refuses them.
             _IMPORT_A.replace("select id,", "select id::int as id,") + _TRANSFORM + _IMPORT_C + _FINAL,
-            ((ReasonCode.UNSUPPORTED_IMPORT_SHAPE,), ("a", "c")),
+            ((ReasonCode.NEEDS_COMPILED_ANALYSIS,), ("a", "c")),
             VerificationStatus.UNVERIFIABLE,
             (ReasonCode.UNSUPPORTED_IMPORT_SHAPE,),
         ),

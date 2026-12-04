@@ -19,6 +19,7 @@ class ReasonCode(str, Enum):
     UNSUPPORTED_MODEL_TYPE = "UNSUPPORTED_MODEL_TYPE"
     UNSUPPORTED_IMPORT_SHAPE = "UNSUPPORTED_IMPORT_SHAPE"
     JINJA_BRANCH_CTE = "JINJA_BRANCH_CTE"
+    DUPLICATE_CTE_NAME = "DUPLICATE_CTE_NAME"
     TRANSFORM_SHARES_UPSTREAM = "TRANSFORM_SHARES_UPSTREAM"
     UNSUPPORTED_COMPARISON_TYPE = "UNSUPPORTED_COMPARISON_TYPE"
     DIFFERENT_PREDICATE = "DIFFERENT_PREDICATE"
@@ -102,7 +103,41 @@ class Projection:
 
 
 @dataclass(frozen=True)
+class ImportColumn:
+    """One select-list item of an import CTE.
+
+    ``column`` is a bare column, optionally renamed; ``qualified`` is the same through the import's from-alias
+    (``c.k``); ``star`` is ``*`` or ``alias.*``, with any modifiers; ``derived`` is anything else read from the
+    relation: a cast, a function call, a literal, a qualifier that isn't the from-alias. ``output`` is the name
+    the item is given (its alias, or a column's own name), or None when the source doesn't spell one.
+    """
+
+    kind: Literal["column", "qualified", "star", "derived"]
+    span: SourceSpan
+    output: Identifier | None
+
+
+@dataclass(frozen=True)
+class ImportShape:
+    """How an import CTE reads its relation: ``select <columns> from <relation> [[as] alias] [where ...]``.
+
+    ``blocker`` says why ``check`` cannot merge the import as written (an expression, a wildcard, the alias, a
+    comment between columns), or is None when it can.
+    """
+
+    relation: RefCall
+    alias: Identifier | None
+    columns: tuple[ImportColumn, ...]
+    predicate_span: SourceSpan | None
+    blocker: str | None
+
+
+@dataclass(frozen=True)
 class SourceCTE:
+    """A top-level CTE. ``import_shape`` is set for every CTE the source frontend reads as an import of one
+    literal relation; ``ref_call`` and ``projections`` only when that import can be merged as written (its
+    shape has no blocker), and are what ``check`` and ``fix`` rewrite."""
+
     identifier: Identifier
     ordinal: int
     cte_span: SourceSpan
@@ -112,6 +147,7 @@ class SourceCTE:
     ref_call: RefCall | None
     projections: tuple[Projection, ...]
     predicate_source_span: SourceSpan | None
+    import_shape: ImportShape | None = None
 
 
 @dataclass(frozen=True)
