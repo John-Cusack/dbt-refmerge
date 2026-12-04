@@ -60,13 +60,14 @@ from dbt_refmerge.source import (
     decode_source,
     describe_call,
     has_unsupported_duplicate_candidates,
-    is_disabled_model,
     is_query_model,
     jinja_alternatives,
     mask_jinja,
     merge_blocker,
+    model_enabled_in_file,
     parse_source_model,
     source_sha256,
+    tokenize_masked,
 )
 from dbt_refmerge.verification.runner import VerificationRequest, VerifyRunner, cleanup_run, verify_postgres_batch
 from dbt_refmerge.workspace import RunWorkspace
@@ -130,8 +131,9 @@ class FixReport:
     reason: str = ""
 
 
-def _model_paths(project_dir: Path) -> list[str]:
-    """``model-paths`` from dbt_project.yml (dbt's default ``models``); unusable values fall back to the default."""
+def _project_yml(project_dir: Path) -> dict[Any, Any]:
+    """``dbt_project.yml`` (or ``dbt_project.yaml`` when there is no ``.yml``) as read by YAML, without rendering
+    its Jinja; empty when it is missing, unreadable or not a mapping."""
     import yaml
 
     for filename in ("dbt_project.yml", "dbt_project.yaml"):
@@ -141,40 +143,125 @@ def _model_paths(project_dir: Path) -> list[str]:
         try:
             raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
-            break
-        paths = raw.get("model-paths") if isinstance(raw, dict) else None
-        if isinstance(paths, list) and paths and all(isinstance(p, str) for p in paths):
-            return paths
-        break
+            return {}
+        return raw if isinstance(raw, dict) else {}
+    return {}
+
+
+def _model_paths(project_dir: Path, project: dict[Any, Any] | None = None) -> list[str]:
+    """``model-paths`` from dbt_project.yml (dbt's default ``models``); unusable values fall back to the default.
+    ``project`` is the file already read by ``_project_yml``."""
+    paths = (_project_yml(project_dir) if project is None else project).get("model-paths")
+    if isinstance(paths, list) and paths and all(isinstance(p, str) for p in paths):
+        return paths
     return ["models"]
 
 
-def _project_name(project_dir: Path) -> str | None:
-    import yaml
-
-    for filename in ("dbt_project.yml", "dbt_project.yaml"):
-        path = project_dir / filename
-        if not path.is_file():
-            continue
-        try:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
-            return None
-        name = raw.get("name") if isinstance(raw, dict) else None
-        return name if isinstance(name, str) else None
-    return None
+def _project_name(project_dir: Path, project: dict[Any, Any] | None = None) -> str | None:
+    name = (_project_yml(project_dir) if project is None else project).get("name")
+    return name if isinstance(name, str) else None
 
 
-def discover_model_files(project_dir: Path) -> list[Path]:
-    """SQL files under the project's model paths. Paths escaping the project are ignored."""
+def _model_dirs(project_dir: Path, project: dict[Any, Any] | None = None) -> list[Path]:
+    """The project's model paths that are directories inside it; one escaping the project is ignored."""
     root = project_dir.resolve()
+    bases = (project_dir / rel for rel in _model_paths(project_dir, project))
+    return [base for base in bases if base.is_dir() and base.resolve().is_relative_to(root)]
+
+
+def discover_model_files(project_dir: Path, project: dict[Any, Any] | None = None) -> list[Path]:
+    """SQL files under the project's model paths. Paths escaping the project are ignored."""
     found: set[Path] = set()
-    for rel in _model_paths(project_dir):
-        base = project_dir / rel
-        if not base.is_dir() or not base.resolve().is_relative_to(root):
-            continue
+    for base in _model_dirs(project_dir, project):
         found.update(p for p in base.rglob("*.sql") if p.is_file())
     return sorted(found)
+
+
+def _sets_enabled(key: object, value: object) -> bool:
+    """Whether a ``dbt_project.yml`` config key sets ``enabled``: ``+enabled``, or the legacy ``enabled`` with a
+    value that isn't a mapping (a mapping is a folder or model named ``enabled``)."""
+    if not isinstance(key, str):
+        return False
+    if key.startswith("+"):
+        return key[1:].strip() == "enabled"
+    return key == "enabled" and not isinstance(value, dict)
+
+
+def _project_config_enabled(models: object, fqn: tuple[str, ...]) -> bool | None:
+    """``enabled`` as ``dbt_project.yml``'s ``models:`` config sets it for the model with this dbt fqn (project
+    name, folders under the model path, model name): False for the literal ``false``, True for any other value
+    (dbt may render a Jinja string to true), None when no level sets it.
+
+    As in dbt, the config at the top of ``models:`` applies first, then each level down the fqn while it is a
+    mapping, so the most specific path wins; within one level a later key wins.
+    """
+    enabled: bool | None = None
+    level = models
+    for part in (*fqn, None):
+        if not isinstance(level, dict):
+            break
+        for key, value in level.items():
+            if _sets_enabled(key, value):
+                enabled = value is not False
+        level = level.get(part) if part is not None else None
+    return enabled
+
+
+def _properties_enabled(model_dirs: Iterable[Path]) -> dict[str, bool]:
+    """``config: enabled`` by model name, from the properties files (``.yml``/``.yaml``) under the model paths:
+    False for the literal ``false``, True for any other value. A versioned model's entry is skipped, since its
+    files aren't named after it, and so is any file YAML can't read. A model named in more than one file is
+    disabled only when every one of them disables it (dbt refuses a model described twice).
+
+    Only a file that spells ``enabled`` is parsed, which keeps a scan of a project with many properties files
+    fast.
+    """
+    import yaml
+
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    found: dict[str, bool] = {}
+    for base in model_dirs:
+        for path in sorted(p for p in base.rglob("*.y*ml") if p.suffix in (".yml", ".yaml") and p.is_file()):
+            try:
+                data = path.read_bytes()
+                raw = yaml.load(data, Loader=loader) if b"enabled" in data else None  # noqa: S506 -- a safe loader
+            except (OSError, yaml.YAMLError):
+                continue
+            models = raw.get("models") if isinstance(raw, dict) else None
+            for entry in models if isinstance(models, list) else ():
+                if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or "versions" in entry:
+                    continue
+                config = entry.get("config")
+                if isinstance(config, dict) and "enabled" in config:
+                    name = entry["name"]
+                    found[name] = found.get(name, False) or config["enabled"] is not False
+    return found
+
+
+def configured_enabled(
+    project_dir: Path, files: Iterable[Path], project: dict[Any, Any], project_name: str | None
+) -> dict[Path, bool]:
+    """``enabled`` for each model file as dbt's configuration outside the model sets it, when it does: a
+    properties file's ``config:`` for the model, else ``dbt_project.yml``'s ``models:`` config by folder path.
+    False only for the literal ``false``; a value set by Jinja may be true. A model's own ``config()`` overrides
+    both (``model_enabled_in_file``)."""
+    model_dirs = _model_dirs(project_dir, project)
+    properties = _properties_enabled(model_dirs)
+    models = project.get("models")
+    found: dict[Path, bool] = {}
+    for path in files:
+        if path.stem in properties:
+            found[path] = properties[path.stem]
+            continue
+        if not isinstance(models, dict):
+            continue
+        base = next(base for base in model_dirs if path.is_relative_to(base))  # every model file is under one
+        folders = path.relative_to(base).parent.parts
+        fqn = (project_name, *folders, path.stem) if project_name is not None else ()
+        enabled = _project_config_enabled(models, fqn)
+        if enabled is not None:
+            found[path] = enabled
+    return found
 
 
 def project_relative_path(model_path: Path, project_dir: Path) -> Path | None:
@@ -205,17 +292,24 @@ def _first_duplicate_calls(calls: Iterable[RefCall]) -> list[RefCall] | None:
     return min(duplicates, key=lambda group: group[0].span.start_byte) if duplicates else None
 
 
-def _literal_calls(source: bytes) -> tuple[RefCall, ...]:
-    """Every literal ref()/source() call in the model, even when its SQL spells a reserved sentinel name."""
+def _literal_calls(source: bytes, dialect: str | None) -> tuple[RefCall, ...]:
+    """Every literal ref()/source() call that is SQL in the model, even when its SQL spells a reserved sentinel
+    name. As in ``cte_relation``, a call inside a SQL comment or string literal (in the dialect's own lexical
+    rules) reads nothing, so it isn't one."""
     try:
-        return tuple(mask_jinja(decode_source(source), reject_sentinel_names=False).ref_calls.values())
+        masked = mask_jinja(decode_source(source), reject_sentinel_names=False)
     except RefmergeError:
         return ()  # not UTF-8 or unterminated Jinja: there is no import to merge
+    return tuple(
+        masked.ref_calls[token.text]
+        for token in tokenize_masked(masked.masked_text, dialect)
+        if token.kind == "word" and token.text in masked.ref_calls
+    )
 
 
-def _may_import_twice(source: bytes) -> bool:
-    """Whether two literal ref()/source() calls in the model may name the same relation."""
-    return _first_duplicate_calls(_literal_calls(source)) is not None
+def _may_import_twice(source: bytes, dialect: str | None) -> bool:
+    """Whether two literal ref()/source() calls that are SQL in the model may name the same relation."""
+    return _first_duplicate_calls(_literal_calls(source, dialect)) is not None
 
 
 def _resolve_upstream(manifest: ManifestView | None, model_uid: str, call: RefCall) -> str:
@@ -378,7 +472,7 @@ def detect_source_duplicates(
                 )
         # The parser can't tell an import from any other use of a relation, so a model it cannot read is
         # only information, and only worth giving when it may name one relation in two literal calls.
-        duplicate_calls = _first_duplicate_calls(_literal_calls(source))
+        duplicate_calls = _first_duplicate_calls(_literal_calls(source, dialect))
         if duplicate_calls is None:
             return None
         first_call = duplicate_calls[0]
@@ -446,14 +540,17 @@ def scan_model(
     fold_unquoted: FoldRule,
     dialect: str,
     project_name: str | None = None,
+    yml_enabled: bool | None = None,
 ) -> list[Finding]:
     """``scan``'s leads for one model: at most one for CTEs that read one relation (``detect_source_duplicates``),
     then at most one for narrowing the imports that lead doesn't already name.
 
-    A model that disables itself with a literal ``config(enabled=false)`` has none, and neither does one whose SQL
-    isn't a query.
+    A disabled model has none, and neither does one whose SQL isn't a query. ``yml_enabled`` is ``enabled`` as
+    the project's YAML sets it for the model (see ``configured_enabled``); the model's own ``config()`` overrides
+    it (``model_enabled_in_file``). The model is disabled when the setting that decides is the literal ``false``.
     """
-    if is_disabled_model(source):
+    in_file = model_enabled_in_file(source)
+    if (yml_enabled if in_file is None else in_file) is False:
         return []  # dbt never builds it, so nothing in it can be acted on
     parsed: ParsedSourceModel | RefmergeError
     try:
@@ -516,7 +613,8 @@ class RefmergeService:
     # -- scan --
     def scan(self, request: ScanRequest) -> ScanReport:
         project_dir = request.config.project_dir
-        files = discover_model_files(project_dir)
+        project = _project_yml(project_dir)
+        files = discover_model_files(project_dir, project)
         manifest: ManifestView | None = None
         target_manifest = project_dir / "target" / "manifest.json"
         if target_manifest.is_file():
@@ -532,7 +630,10 @@ class RefmergeService:
             profile=request.config.profile,
             target=request.config.target,
         )
-        project_name = (manifest.metadata.project_name if manifest is not None else None) or _project_name(project_dir)
+        project_name = (manifest.metadata.project_name if manifest is not None else None) or _project_name(
+            project_dir, project
+        )
+        enabled = configured_enabled(project_dir, files, project, project_name)
         nodes_by_path = {
             node.original_file_path.replace("\\", "/"): node.unique_id
             for node in (_project_models(manifest) if manifest is not None else [])
@@ -543,7 +644,16 @@ class RefmergeService:
             rel = path.relative_to(project_dir).as_posix()
             uid = nodes_by_path.get(rel, f"model.{path.stem}")
             findings.extend(
-                scan_model(path.read_bytes(), manifest, uid, path, spec.fold_unquoted, dialect, project_name)
+                scan_model(
+                    path.read_bytes(),
+                    manifest,
+                    uid,
+                    path,
+                    spec.fold_unquoted,
+                    dialect,
+                    project_name,
+                    enabled.get(path),
+                )
             )
         # By file, then line. Stable: on one line, a duplicate-import lead stays ahead of a column-pruning lead.
         findings.sort(key=lambda f: (str(f.source_path), f.model_unique_id, f.line))
@@ -683,7 +793,7 @@ class RefmergeService:
             # A model that cannot be analyzed is only worth reporting when it may import a relation twice;
             # otherwise every incremental or unparseable model would fail `check`.
             evidence = raw if raw is not None else node.raw_code.encode("utf-8")
-            if not prunings and not _may_import_twice(evidence):
+            if not prunings and not _may_import_twice(evidence, spec.sqlglot_dialect):
                 return ModelResult(node.unique_id, path, _ok_noop_receipt(ws, context, view, node, evidence), "")
             return ModelResult(node.unique_id, path, _unverifiable_receipt(ws, context, view, node, codes), "")
 

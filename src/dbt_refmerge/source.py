@@ -1376,55 +1376,75 @@ def is_query_model(data: bytes, dialect: str | None = None) -> bool:
 _IF_FOR_TAG = re.compile(rb"\{%[-+]?\s*(if|for|endif|endfor)\b")
 
 
-def _sets_enabled_false(tag: bytes) -> bool:
-    """Whether a ``{{ config(...) }}`` tag sets ``enabled`` to the literal ``false``/``False``: as a keyword, in
-    a dict passed as its one argument, or in a ``**{...}`` dict."""
+def _enabled_in_config_tag(tag: bytes) -> bool | None:
+    """What a ``{{ config(...) }}`` tag sets ``enabled`` to: False for the literal ``false``/``False`` (as a
+    keyword, in a dict passed as its one argument, or in a ``**{...}`` dict), True for any other value, and None
+    when it doesn't set ``enabled``. A tag that may set it in a way that can't be read (an argument or ``**``
+    mapping Jinja computes, a dict key that isn't a literal, a tag that isn't one plain call) counts as True: dbt
+    may compute ``true``. The last setting in the tag wins, as in dbt."""
     try:
         template = _JINJA_ENV.parse(tag.decode("utf-8"))
     except Exception:
-        return False
+        return True
     output = template.body[0]
     assert isinstance(output, _jnodes.Output)  # the tag is one {{ }}
     call = output.nodes[0]
     if not (isinstance(call, _jnodes.Call) and isinstance(call.node, _jnodes.Name)):  # `{{ config(...) ~ '' }}`
-        return False
-    settings: list[tuple[object, _jnodes.Node]] = [(kw.key, kw.value) for kw in call.kwargs]
+        return True
+    if call.dyn_args is not None:  # `config(*settings)`
+        return True
+    settings: list[tuple[object, _jnodes.Node]] = []
     for mapping in (*call.args[:1], call.dyn_kwargs):
-        if isinstance(mapping, _jnodes.Dict):
-            settings.extend(
-                (pair.key.value, pair.value) for pair in mapping.items if isinstance(pair.key, _jnodes.Const)
-            )
-    return any(
-        key == "enabled" and isinstance(value, _jnodes.Const) and value.value is False for key, value in settings
-    )
+        if mapping is None:
+            continue
+        if not isinstance(mapping, _jnodes.Dict):
+            return True  # `config(settings)` or `config(**settings)`
+        for pair in mapping.items:
+            if not isinstance(pair.key, _jnodes.Const):
+                return True
+            settings.append((pair.key.value, pair.value))
+    settings.extend((kw.key, kw.value) for kw in call.kwargs)
+    values = [value for key, value in settings if key == "enabled"]
+    if not values:
+        return None
+    return not (isinstance(values[-1], _jnodes.Const) and values[-1].value is False)
 
 
-def is_disabled_model(data: bytes) -> bool:
-    """Whether the model disables itself with a literal ``{{ config(enabled=false) }}``, so dbt never builds it.
+def model_enabled_in_file(data: bytes) -> bool | None:
+    """What the model's own ``{{ config() }}`` calls set ``enabled`` to: False when the model disables itself
+    with a literal ``{{ config(enabled=false) }}`` (or ``False``), so dbt never builds it; True when a
+    ``config()`` call may set it to anything else; None when none sets it (or the source can't be read), so
+    ``dbt_project.yml`` and properties files decide.
 
-    Only a ``config()`` call outside every Jinja ``if``/``for`` block, ``{% set %}`` block, macro and call body
-    counts, and only with the literal ``false`` (or ``False``): a value Jinja computes may be true when the
-    model compiles. ``enabled`` set in ``dbt_project.yml`` or a properties file isn't read.
+    In dbt a later ``config()`` call overrides an earlier one, so the last call that sets ``enabled`` decides.
+    Only a call outside every Jinja ``if``/``for`` block, ``{% set %}`` block, macro and call body is sure to
+    run where it is written, and only the literal ``false`` is sure to be false: a value Jinja computes may be
+    true when the model compiles. So a call inside such a block that sets ``enabled`` at all makes the result
+    True, wherever it is.
     """
     try:
         masked = mask_jinja(decode_source(data), reject_sentinel_names=False)
     except SourceParseError:
-        return False
+        return None
     hidden = _non_output_ranges(masked)
     depth = 0
+    enabled: bool | None = None
+    unsure = False
     for jinja in masked.jinja_spans:
         tag = _IF_FOR_TAG.match(jinja.text) if jinja.kind == "statement" else None
         if tag is not None:
             depth += 1 if tag.group(1) in (b"if", b"for") else -1
-        elif (
-            depth == 0
-            and jinja.kind == "expression"
-            and _CONFIG_CALL.match(jinja.text)
-            and not any(start <= jinja.span.start_byte < end for start, end in hidden)
-            and _sets_enabled_false(jinja.text)
-        ):
-            return True
-    return False
+            continue
+        if jinja.kind != "expression" or not _CONFIG_CALL.match(jinja.text):
+            continue
+        setting = _enabled_in_config_tag(jinja.text)
+        if setting is None:
+            continue
+        if depth != 0 or any(start <= jinja.span.start_byte < end for start, end in hidden):
+            unsure = True
+        else:
+            enabled = setting
+    return True if unsure else enabled
 
 
 def describe_call(call: RefCall) -> str:
