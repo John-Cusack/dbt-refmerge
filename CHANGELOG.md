@@ -1,4 +1,4 @@
-# Unreleased
+# 0.4.1 (2026-12-04)
 The `scan` JSON stays at `schema_version` "1".
 
 New reason code:
