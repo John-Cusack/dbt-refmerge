@@ -91,8 +91,9 @@ def test_check_continues_past_unparseable_model(make_project, fake_dbt, tmp_path
         "with recursive r as (select 1 as n) select * from r\n",
         "{{ config(materialized='incremental') }}\nselect * from {{ ref('stg_orders') }}\n",
         "{{ config(materialized='ephemeral') }}\nwith a as (select id from {{ ref('stg_orders') }}) select * from a\n",
+        "with recursive r as (select id from {{ ref('stg_orders') }}) select * from r\n-- was: join {{ ref('stg_orders') }}\n",
     ],
-    ids=["unparseable", "incremental", "ephemeral-single-import"],
+    ids=["unparseable", "incremental", "ephemeral-single-import", "unparseable-with-a-commented-ref"],
 )
 def test_models_it_cannot_analyze_pass_when_they_import_nothing_twice(make_project, fake_dbt, tmp_path, model):
     # Refusing them would make every project with an incremental or recursive model fail check.

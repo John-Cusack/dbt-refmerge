@@ -1,3 +1,21 @@
+# Unreleased
+The `scan` JSON stays at `schema_version` "1".
+
+- `scan` now skips models disabled outside the model file, as dbt does: `enabled: false` for the model in a
+  properties file under the `model-paths` (`config: enabled: false`), or `+enabled: false` (or the older
+  `enabled: false`) in `dbt_project.yml`'s `models:` config, for the whole project, a folder or the model.
+  The first place that sets `enabled` decides, in dbt's order: the model's own `config()`, then its properties
+  file, then the most specific path in `dbt_project.yml`. So a model in a disabled folder that enables itself
+  with `{{ config(enabled=true) }}` is still scanned.
+- Only the literal `false` disables a model. A value Jinja computes, in a `config()` call or a YAML file
+  (`+enabled: "{{ target.name == 'prod' }}"`), may be true, so the model is scanned. A `config()` call that
+  may set `enabled` inside a Jinja `if`/`for` block, a `{% set %}` block or a macro now also keeps the model
+  scanned, and in-file `config()` calls are read in order, the last one that sets `enabled` winning: a later
+  `{{ config(enabled=true) }}` re-enables a model.
+- A model the source parser can't read no longer gets an information lead for one relation named twice when
+  one of the calls is inside a SQL comment or string: `-- was: join {{ ref('x') }}` reads nothing. `check`
+  no longer refuses such a model for it either; it reports `NO_DUPLICATE_IMPORT`.
+
 # 0.4.1 (2026-12-04)
 The `scan` JSON stays at `schema_version` "1".
 

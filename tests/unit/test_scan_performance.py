@@ -10,6 +10,7 @@ from dbt_refmerge.config import AppConfig
 from dbt_refmerge.orchestrator import RefmergeService, ScanRequest
 
 MODELS = 1_000
+AREAS = 20
 REFERENCE_ITERATIONS = 1_000_000
 REFERENCE_RUNS = 3
 # Since scan parses each model once, local CPython 3.12 measured best-of-three ratios of 16 to 27 (it was
@@ -42,6 +43,17 @@ def _model(index: int) -> str:
     )
 
 
+def _properties(area: int) -> str:
+    """One properties file per folder, describing its models; every tenth sets ``enabled``, which scan reads."""
+    entries = "".join(
+        f"  - name: model_{i}\n    description: one synthetic model\n"
+        + ("    config:\n      enabled: true\n" if i % 10 == 0 else "")
+        + "    columns:\n      - name: order_id\n        data_tests: [not_null, unique]\n"
+        for i in range(area, MODELS, AREAS)
+    )
+    return f"version: 2\nmodels:\n{entries}"
+
+
 def _reference_workload() -> int:
     result = 0
     for value in range(REFERENCE_ITERATIONS):
@@ -70,7 +82,13 @@ def _tracing() -> bool:
 def test_scan_of_a_thousand_models_stays_fast(make_project):
     if _tracing():
         pytest.skip("timing is not comparable under a coverage tracer")
-    root = make_project({f"models/area_{i % 20}/model_{i}.sql": _model(i) for i in range(MODELS)})
+    root = make_project(
+        {
+            "dbt_project.yml": "name: p\nprofile: p\nmodels:\n  p:\n    +materialized: view\n    area_0:\n      +enabled: true\n",
+            **{f"models/area_{i % AREAS}/model_{i}.sql": _model(i) for i in range(MODELS)},
+            **{f"models/area_{area}/_properties.yml": _properties(area) for area in range(AREAS)},
+        }
+    )
     config = AppConfig(project_dir=root, adapter="snowflake")
 
     def scan_once():

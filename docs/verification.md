@@ -16,7 +16,7 @@
 
    [Column pruning](column-pruning.md) can also narrow a single direct import, replacing `SELECT *` or removing unused plain columns. It retains inputs needed by every consumer and can make wildcard duplicate imports eligible for merging. The same materialization, volatility, compiled-delta and warehouse gates apply.
 
-   Models that can't be analyzed are refused when two literal `ref()`/`source()` calls in them may name the same relation, or when a planned column pruning cannot pass the verification gates. Otherwise they have no supported rewrite (`NO_DUPLICATE_IMPORT`).
+   Models that can't be analyzed are refused when two literal `ref()`/`source()` calls in their SQL (not inside a comment or string) may name the same relation, or when a planned column pruning cannot pass the verification gates. Otherwise they have no supported rewrite (`NO_DUPLICATE_IMPORT`).
 4. **Candidate compile and delta gate.** Compiles every rewritten model in one `dbt compile`. The compiled SQL must differ from the baseline exactly as pruning and merging predict; anything else is `COMPILE_DRIFT`.
 5. **Warehouse proof**, for all remaining models together:
    - writes a throwaway dbt project (the harness) holding, for each model, the baseline and candidate compiled SQL as two views;
